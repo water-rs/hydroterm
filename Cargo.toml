@@ -69,7 +69,6 @@ libraries = [
 # graph holds exactly one copy of each crate.
 [patch.crates-io]
 waterkit-notification = { git = "https://github.com/water-rs/waterkit", rev = "2f1e359284b7d1f06f47689fac9a4677753b586b" }
-block = { git = "https://github.com/Dicklesworthstone/rust-block", rev = "b39ae859d1ee8e8cb5eef6a516471f1578d26b96" }
 cherenkov = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
 cherenkov-cpu = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
 cherenkov-gpu = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
