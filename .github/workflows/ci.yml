@@ -17,12 +17,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install system dependencies
-        # git + libssl-dev + pkg-config: the cargo-dylint driver build script
-        # clones and checks out rust-clippy. libfontconfig-dev: the
-        # yeslogic-fontconfig-sys build script needs fontconfig.pc.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends git libssl-dev pkg-config libgbm-dev libfontconfig-dev
+        uses: water-rs/.github/.github/actions/setup-linux-deps@main
+        with:
+          profile: minimal
+          runtime-fonts: "false"
+          extra: "openssl"
 
       - name: Install the pinned lint toolchain
         # dtolnay/rust-toolchain sets `rustup default` on each install, so the
