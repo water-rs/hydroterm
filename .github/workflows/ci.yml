@@ -19,7 +19,7 @@ jobs:
       - name: Install system dependencies
         uses: water-rs/.github/.github/actions/setup-linux-deps@main
         with:
-          profile: minimal
+          profile: desktop
           gpu: "true"
           runtime-fonts: "false"
           extra: "openssl"
