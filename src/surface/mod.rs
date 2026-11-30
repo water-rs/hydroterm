@@ -304,7 +304,7 @@ impl TermSurface {
             hover_link: Vec::new(),
             hover_cursor: binding(CursorStyle::IBeam),
             bg_img: Rc::new(RefCell::new((None, None))),
-            a11y_value: binding(None),
+            a11y_value: Binding::default(),
             input_stats: std::env::var_os("HYDROTERM_INPUT_STATS").is_some(),
             stat_events: 0,
             stat_keys: 0,

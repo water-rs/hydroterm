@@ -31,7 +31,7 @@ jobs:
         # nightly via its rust-toolchain.toml.
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-05-28
+          toolchain: nightly-2026-10-30
           components: llvm-tools-preview, rustc-dev
 
       - name: Install Rust toolchain
@@ -57,9 +57,11 @@ jobs:
         # release tarballs instead of compiling from source.
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-dylint@6.3.2,dylint-link@6.3.2
+          tool: cargo-dylint@6.4.0,dylint-link@6.4.0
 
       - name: Dylint
+        env:
+          DYLINT_RUSTFLAGS: -D warnings
         run: cargo dylint --all
 
   gate-macos:

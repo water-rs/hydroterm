@@ -27,12 +27,13 @@ fn drop_payload_decodes_and_quotes() {
 
 #[test]
 fn drop_files_preserve_filename_boundaries() {
-    let files = [waterui::Url::from_file_path("/tmp/a space.txt").to_string()];
+    use waterui::Url;
+    let files = [Url::from_file_path("/tmp/a space.txt").to_string()];
     assert_eq!(drop_file_payload(&files), "'/tmp/a space.txt'");
 
     let files = [
-        waterui::Url::from_file_path("/tmp/a space.txt").to_string(),
-        waterui::Url::from_file_path("/tmp/it's.txt").to_string(),
+        Url::from_file_path("/tmp/a space.txt").to_string(),
+        Url::from_file_path("/tmp/it's.txt").to_string(),
         "file:///tmp/encoded%20space.txt".to_string(),
     ];
     assert_eq!(
@@ -137,6 +138,10 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
+use waterui::canvas::CanvasView;
+use waterui::graphics::backend::SceneResources;
+use waterui::log::subscriber::DefaultGuard;
+use waterui::log::subscriber::set_default;
 
 #[derive(Clone, Copy)]
 struct Sz(usize, usize);
@@ -240,22 +245,17 @@ fn cursor_click_seq_emits_arrows() {
     assert!(cursor_click_seq(0).is_empty());
 }
 
-fn mount_canvas_view(canvas: Canvas) -> waterui::canvas::CanvasView {
+fn mount_canvas_view(canvas: Canvas) -> CanvasView {
     use waterui::{AnyView, Environment, View};
     use waterui_core::Native;
     let env = Environment::new();
     AnyView::new(canvas.body(&env).body(&env))
-        .downcast::<Native<waterui::canvas::CanvasView>>()
+        .downcast::<Native<CanvasView>>()
         .expect("Canvas lowers to Native<CanvasView>")
         .into_inner()
 }
 
-fn record_canvas_frame(
-    view: &mut waterui::canvas::CanvasView,
-    resources: &waterui::graphics::backend::SceneResources,
-    width: f32,
-    height: f32,
-) {
+fn record_canvas_frame(view: &mut CanvasView, resources: &SceneResources, width: f32, height: f32) {
     use waterui::graphics::backend::draw::{Content, LayoutSize};
     // First pass applies layout box (`size`); second pass records any stale
     // `Cx::scope` region triggered by the box change and publishes statuses.
@@ -330,9 +330,9 @@ fn rebuild_for_engine_re_registers_background_image() {
 struct LimitedFixtures {
     app: AppState,
     session: Rc<crate::app::Session>,
-    resources: waterui::graphics::backend::SceneResources,
+    resources: SceneResources,
     logs: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    _guard: waterui::log::subscriber::DefaultGuard,
+    _guard: DefaultGuard,
 }
 
 fn limited_fixtures() -> LimitedFixtures {
@@ -374,7 +374,7 @@ fn limited_fixtures() -> LimitedFixtures {
     );
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = logs.clone();
-    let guard = waterui::log::subscriber::set_default(
+    let guard = set_default(
         tracing_subscriber::fmt()
             .with_writer(move || LogSink(sink.clone()))
             .with_ansi(false)

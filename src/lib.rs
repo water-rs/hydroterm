@@ -30,6 +30,7 @@ mod theme;
 
 use crate::app::AppState;
 use waterui::Plugin;
+use waterui::app::AppPhase::Active;
 use waterui::app::{App, AppMenuBar, LastWindowPolicy, Quit, Windows};
 use waterui::log;
 use waterui::prelude::*;
@@ -139,10 +140,10 @@ pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
         .window(window_channel)
         .on_last_window_closed(policy)
         .state(&state)
-        .on_phase_change(move |phase: waterui::app::AppPhase| {
+        .on_phase_change(move |phase: AppPhase| {
             let st = phase_state.clone();
             async move {
-                if phase == waterui::app::AppPhase::Active {
+                if phase == Active {
                     st.start_quick_listener();
                 }
             }
@@ -167,7 +168,7 @@ pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
 /// makes New Window / Toggle Quick Terminal / Quit work with zero
 /// windows. The handlers take `AppState` from `App::state(&state)`.
 #[cfg(target_os = "macos")]
-fn menus() -> impl waterui::component::MenuBarView {
+fn menus() -> impl MenuBarView {
     use crate::keys::TermAction;
     let cmd = |label: &'static str, shortcut: Shortcut, action: TermAction| {
         label

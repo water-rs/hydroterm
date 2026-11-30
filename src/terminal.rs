@@ -37,6 +37,7 @@ use alacritty_terminal::vte::ansi::{
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 
 use crate::osctap::{OscScanner, ShellRedraw, TapEvent};
+use waterui::log::debug;
 
 /// Max bytes staged in the scanner before the reader force-locks the term
 /// rather than keep buffering — same bound the upstream loop uses
@@ -251,7 +252,7 @@ impl EventProxy {
         slot.0 += 1;
         slot.1 = Box::new(f);
         if std::env::var_os("HYDRO_SNIFF").is_some() {
-            waterui::log::debug!(target: "hydroterm::sniff", epoch = slot.0, "wake install");
+            debug!(target: "hydroterm::sniff", epoch = slot.0, "wake install");
         }
         slot.0
     }
@@ -261,7 +262,7 @@ impl EventProxy {
     pub fn clear_wake(&self, epoch: u64) {
         let mut slot = self.inner.wake.lock().unwrap();
         if std::env::var_os("HYDRO_SNIFF").is_some() {
-            waterui::log::debug!(
+            debug!(
                 target: "hydroterm::sniff",
                 epoch,
                 current = slot.0,
@@ -281,7 +282,7 @@ impl EventProxy {
 
     fn wake(&self) {
         if std::env::var_os("HYDRO_SNIFF").is_some() {
-            waterui::log::debug!(target: "hydroterm::sniff", "wake fire");
+            debug!(target: "hydroterm::sniff", "wake fire");
         }
         (self.inner.wake.lock().unwrap().1)();
     }
@@ -610,7 +611,7 @@ impl Terminal {
                 return;
             }
             if std::env::var_os("HYDRO_SNIFF").is_some() {
-                waterui::log::debug!(
+                debug!(
                     target: "hydroterm::sniff",
                     ms = sniff_ms(),
                     shell = ?self.shell_pid.lock().unwrap(),
@@ -637,7 +638,7 @@ impl Terminal {
                             .c,
                     );
                 }
-                waterui::log::debug!(
+                debug!(
                     target: "hydroterm::sniff",
                     ms = sniff_ms(),
                     shell = ?self.shell_pid.lock().unwrap(),
@@ -751,7 +752,7 @@ fn clear_prompt_for_redraw<T: EventListener>(
     let sniff = std::env::var_os("HYDRO_SNIFF").is_some();
     let clear_rows = |grid: &mut Term<T>, start: i32, end: i32| {
         if sniff {
-            waterui::log::debug!(
+            debug!(
                 target: "hydroterm::sniff",
                 ms = sniff_ms(),
                 start,
@@ -1152,7 +1153,7 @@ impl OnResize for TapPty {
             unsafe {
                 libc::ioctl(self.inner.file().as_raw_fd(), libc::TIOCGWINSZ, &mut ws);
             }
-            waterui::log::debug!(
+            debug!(
                 target: "hydroterm::sniff",
                 ms = sniff_ms(),
                 old_rows = ws.ws_row,
@@ -2713,6 +2714,7 @@ mod tests {
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::vte::ansi::Processor;
+    use waterui::log::info;
 
     #[derive(Clone, Copy)]
     struct Sz(usize, usize);
@@ -2760,7 +2762,7 @@ mod tests {
             p.advance(&mut term, chunk);
         }
         let dt = t.elapsed().as_secs_f64();
-        waterui::log::info!(seconds = dt, mb_per_sec = mb() / dt, "bench advance-only");
+        info!(seconds = dt, mb_per_sec = mb() / dt, "bench advance-only");
 
         // (b) scanner feed+take alone.
         let mut s = OscScanner::new();
@@ -2776,7 +2778,7 @@ mod tests {
             }
         }
         let dt = t.elapsed().as_secs_f64();
-        waterui::log::info!(seconds = dt, mb_per_sec = mb() / dt, "bench scanner-only");
+        info!(seconds = dt, mb_per_sec = mb() / dt, "bench scanner-only");
 
         // (c) the combined reader pipeline: scan -> take -> advance.
         let mut term = Term::new(Config::default(), &Sz(26, 69), VoidListener);
@@ -2794,7 +2796,7 @@ mod tests {
             }
         }
         let dt = t.elapsed().as_secs_f64();
-        waterui::log::info!(seconds = dt, mb_per_sec = mb() / dt, "bench pipeline");
+        info!(seconds = dt, mb_per_sec = mb() / dt, "bench pipeline");
     }
 
     /// Row text reconstructed as the renderer sees it: each cell's base char

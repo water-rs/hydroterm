@@ -21,6 +21,7 @@ use waterui::prelude::*;
 use waterui::reactive::{Binding, Computed, binding};
 
 use crate::config::CustomShaderAnimation;
+use waterui::graphics::WithEffect;
 
 /// Total `f32` uniform slots wired onto each `ShaderEffect`.
 pub const SHADER_PARAM_SLOTS: usize = SHADER_EFFECT_MAX_PARAMS;
@@ -357,13 +358,13 @@ pub fn wrap_with_custom_shaders<V: View + 'static>(
     let continuous: Computed<bool> = match anim_mode {
         CustomShaderAnimation::False => Computed::constant(false),
         CustomShaderAnimation::Always => Computed::constant(true),
-        CustomShaderAnimation::Focused => params.focused.clone().computed(),
+        CustomShaderAnimation::Focused => params.focused.computed(),
     };
     let mut current = AnyView::new(view);
     for path in paths {
         match compile_shader_path(path, config_dir) {
             Ok(effect) => {
-                let mut with_effect = waterui::graphics::WithEffect::new(current, effect);
+                let mut with_effect = WithEffect::new(current, effect);
                 for idx in 0..SHADER_PARAM_SLOTS {
                     with_effect = with_effect.param(params.slot(idx));
                 }
@@ -456,9 +457,9 @@ mod tests {
             let params_for_view = params.clone();
             let paths_for_view = paths.clone();
             let runtime = hydrolysis::HeadlessRuntime::new(
-                waterui::Environment::new(),
+                Environment::new(),
                 move || {
-                    let base = waterui::Color::srgb(0, 0, 255).width(64.0).height(64.0);
+                    let base = Color::srgb(0, 0, 255).width(64.0).height(64.0);
                     wrap_with_custom_shaders(
                         base,
                         &paths_for_view,

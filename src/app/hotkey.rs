@@ -1,4 +1,5 @@
 use super::*;
+use waterui::hotkey::NamedKey::F12;
 
 /// One live `keybind = global:chord=action` registration via
 /// [`waterui::hotkey::GlobalShortcut`]; dropping the entry unregisters it.
@@ -124,7 +125,7 @@ impl AppState {
         let slot = self.quick_shortcut.clone();
         let unavail = self.quick_unavailable.clone();
         let task = spawn_local(async move {
-            let f12 = Hotkey::new(waterui::hotkey::NamedKey::F12, HotkeyModifiers::empty());
+            let f12 = Hotkey::new(F12, HotkeyModifiers::empty());
             let app_cb = app.clone();
             match GlobalShortcut::register(f12, move |_| {
                 app_cb.toggle_quick();

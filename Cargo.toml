@@ -56,7 +56,7 @@ opt-level = 2
 
 [workspace.metadata.dylint]
 libraries = [
-  { git = "https://github.com/water-rs/lints", rev = "6aa2ab974b0e7a44b8babad6575589d25099a53a" },
+  { git = "https://github.com/water-rs/lints", rev = "0e478c3771d3fc069d819402436462d52f5d8ebf" },
 ]
 
 # Framework pins — authored by `water channel dev` so every waterui crate in

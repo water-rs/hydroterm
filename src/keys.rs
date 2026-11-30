@@ -4,6 +4,18 @@
 
 use alacritty_terminal::term::TermMode;
 use keyboard_types::{Code, Key, Modifiers, NamedKey};
+use waterui::component::ShortcutNamedKey::ArrowDown;
+use waterui::component::ShortcutNamedKey::ArrowLeft;
+use waterui::component::ShortcutNamedKey::ArrowRight;
+use waterui::component::ShortcutNamedKey::ArrowUp;
+use waterui::component::ShortcutNamedKey::Backspace;
+use waterui::component::ShortcutNamedKey::End;
+use waterui::component::ShortcutNamedKey::Escape;
+use waterui::component::ShortcutNamedKey::F11;
+use waterui::component::ShortcutNamedKey::Home;
+use waterui::component::ShortcutNamedKey::PageDown;
+use waterui::component::ShortcutNamedKey::PageUp;
+use waterui::component::ShortcutNamedKey::Tab;
 use waterui::component::{Shortcut, ShortcutKey};
 
 /// Build the byte sequence for a key press. `text` is the already-composed
@@ -396,7 +408,7 @@ fn lookup_action(
 
 fn shared_action_bindings() -> &'static [ActionBinding] {
     const BINDINGS: &[ActionBinding] = &[binding(
-        ShortcutKey::Named(waterui::component::ShortcutNamedKey::F11),
+        ShortcutKey::Named(F11),
         Modifiers::empty(),
         TermAction::Fullscreen,
     )];
@@ -863,102 +875,74 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
         ),
         binding(ShortcutKey::Character('p'), s.union(h), TermAction::Palette),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::Escape),
+            ShortcutKey::Named(Escape),
             Modifiers::empty(),
             TermAction::EndSearch,
         ),
+        binding(ShortcutKey::Named(Tab), c, TermAction::NextTab),
+        binding(ShortcutKey::Named(Tab), c.union(h), TermAction::PrevTab),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::Tab),
-            c,
-            TermAction::NextTab,
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::Tab),
-            c.union(h),
-            TermAction::PrevTab,
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowLeft),
+            ShortcutKey::Named(ArrowLeft),
             h,
             TermAction::AdjustSelection(AdjustSel::Left),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowRight),
+            ShortcutKey::Named(ArrowRight),
             h,
             TermAction::AdjustSelection(AdjustSel::Right),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowUp),
+            ShortcutKey::Named(ArrowUp),
             h,
             TermAction::AdjustSelection(AdjustSel::Up),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowDown),
+            ShortcutKey::Named(ArrowDown),
             h,
             TermAction::AdjustSelection(AdjustSel::Down),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::PageUp),
+            ShortcutKey::Named(PageUp),
             h,
             TermAction::AdjustSelection(AdjustSel::PageUp),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::PageDown),
+            ShortcutKey::Named(PageDown),
             h,
             TermAction::AdjustSelection(AdjustSel::PageDown),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::Home),
+            ShortcutKey::Named(Home),
             h,
             TermAction::AdjustSelection(AdjustSel::Home),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::End),
+            ShortcutKey::Named(End),
             h,
             TermAction::AdjustSelection(AdjustSel::End),
         ),
+        binding(ShortcutKey::Named(Home), s, TermAction::ScrollToTop),
+        binding(ShortcutKey::Named(End), s, TermAction::ScrollToBottom),
+        binding(ShortcutKey::Named(PageUp), s, TermAction::ScrollPageUp),
+        binding(ShortcutKey::Named(PageDown), s, TermAction::ScrollPageDown),
+        binding(ShortcutKey::Named(ArrowUp), s, TermAction::JumpToPrompt(-1)),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::Home),
-            s,
-            TermAction::ScrollToTop,
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::End),
-            s,
-            TermAction::ScrollToBottom,
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::PageUp),
-            s,
-            TermAction::ScrollPageUp,
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::PageDown),
-            s,
-            TermAction::ScrollPageDown,
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowUp),
-            s,
-            TermAction::JumpToPrompt(-1),
-        ),
-        binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowDown),
+            ShortcutKey::Named(ArrowDown),
             s,
             TermAction::JumpToPrompt(1),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowUp),
+            ShortcutKey::Named(ArrowUp),
             s.union(h),
             TermAction::JumpToPrompt(-1),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowDown),
+            ShortcutKey::Named(ArrowDown),
             s.union(h),
             TermAction::JumpToPrompt(1),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowLeft),
+            ShortcutKey::Named(ArrowLeft),
             s.union(a),
             TermAction::FocusPaneDir {
                 horizontal: true,
@@ -966,7 +950,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowRight),
+            ShortcutKey::Named(ArrowRight),
             s.union(a),
             TermAction::FocusPaneDir {
                 horizontal: true,
@@ -974,7 +958,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowUp),
+            ShortcutKey::Named(ArrowUp),
             s.union(a),
             TermAction::FocusPaneDir {
                 horizontal: false,
@@ -982,7 +966,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowDown),
+            ShortcutKey::Named(ArrowDown),
             s.union(a),
             TermAction::FocusPaneDir {
                 horizontal: false,
@@ -990,7 +974,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowLeft),
+            ShortcutKey::Named(ArrowLeft),
             s.union(c),
             TermAction::ResizePane {
                 horizontal: true,
@@ -999,7 +983,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowRight),
+            ShortcutKey::Named(ArrowRight),
             s.union(c),
             TermAction::ResizePane {
                 horizontal: true,
@@ -1008,7 +992,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowUp),
+            ShortcutKey::Named(ArrowUp),
             s.union(c),
             TermAction::ResizePane {
                 horizontal: false,
@@ -1017,7 +1001,7 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowDown),
+            ShortcutKey::Named(ArrowDown),
             s.union(c),
             TermAction::ResizePane {
                 horizontal: false,
@@ -1026,27 +1010,27 @@ fn platform_action_bindings() -> impl AsRef<[ActionBinding]> {
             },
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowRight),
+            ShortcutKey::Named(ArrowRight),
             s,
             TermAction::TypeText("\x05".into()),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowLeft),
+            ShortcutKey::Named(ArrowLeft),
             s,
             TermAction::TypeText("\x01".into()),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::Backspace),
+            ShortcutKey::Named(Backspace),
             s,
             TermAction::TypeText("\x15".into()),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowLeft),
+            ShortcutKey::Named(ArrowLeft),
             a,
             TermAction::EscSeq("b".into()),
         ),
         binding(
-            ShortcutKey::Named(waterui::component::ShortcutNamedKey::ArrowRight),
+            ShortcutKey::Named(ArrowRight),
             a,
             TermAction::EscSeq("f".into()),
         ),

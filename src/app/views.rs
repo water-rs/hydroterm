@@ -1,4 +1,5 @@
 use super::*;
+use waterui_core::handler::ViewBuilder;
 
 /// One terminal pane: the `SceneView` running `TermSurface` plus the
 /// search bar sibling above it. A `View` impl (not free-standing view code)
@@ -649,7 +650,7 @@ pub struct AppWindowRoot {
     pub state: AppState,
 }
 
-impl waterui_core::handler::ViewBuilder for AppWindowRoot {
+impl ViewBuilder for AppWindowRoot {
     type Output = Self;
 
     fn build(&self) -> Self::Output {

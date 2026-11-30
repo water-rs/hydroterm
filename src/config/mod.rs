@@ -27,6 +27,9 @@ pub use keybind::*;
 pub use parse::ACTION_NAMES;
 pub use types::*;
 pub use watcher::*;
+use waterui::color::ColorScheme;
+use waterui::color::ColorScheme::Dark;
+use waterui::color::ColorScheme::Light;
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -835,20 +838,16 @@ impl AppConfig {
     /// Resolve the theme reference into a concrete theme using the ambient
     /// platform `ColorScheme` (`ColorScheme::Dark` when unspecified).
     pub fn resolve_theme(&self) -> Theme {
-        self.resolve_theme_for_scheme(waterui::color::ColorScheme::Dark)
+        self.resolve_theme_for_scheme(Dark)
     }
 
     /// Resolve the theme reference against `system_scheme`.
-    pub fn resolve_theme_for_scheme(&self, system_scheme: waterui::color::ColorScheme) -> Theme {
+    pub fn resolve_theme_for_scheme(&self, system_scheme: ColorScheme) -> Theme {
         match &self.theme {
             ThemeRef::Auto => Theme::for_scheme(system_scheme),
             ThemeRef::Named(name) => Theme::by_name(name).unwrap_or_else(Theme::hydroterm_dark),
             ThemeRef::Pair { light, dark } => {
-                let name = if system_scheme == waterui::color::ColorScheme::Light {
-                    light
-                } else {
-                    dark
-                };
+                let name = if system_scheme == Light { light } else { dark };
                 Theme::by_name(name).unwrap_or_else(Theme::hydroterm_dark)
             }
         }

@@ -306,7 +306,7 @@ impl Instance {
     /// Bind the ambient platform `ColorScheme` from `env` before `App`
     /// installs its own `Theme::color_scheme` override.
     pub fn bind_ambient_color_scheme(self: &Rc<Self>, env: &Environment) {
-        let ambient = waterui::theme::current_color_scheme(env);
+        let ambient = current_color_scheme(env);
         self.system_scheme.set(ambient.snapshot());
         let weak = Rc::downgrade(self);
         let guard = ambient.watch(move |ctx| {

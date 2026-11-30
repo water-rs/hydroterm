@@ -498,7 +498,6 @@ pub(super) fn palette_view(state: AppState) -> impl View {
         })
         .computed();
     let card_max_h = rows_signal
-        .clone()
         .map(|rows| (PALETTE_CHROME_H + rows.len() as f32 * PALETTE_ROW_H).min(PALETTE_CARD_MAX_H));
     let collection = SignalCollection::new(rows_signal);
     let list = List::for_each(collection, move |item: PaletteRow| {
