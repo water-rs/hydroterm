@@ -464,3 +464,55 @@ fn kitty_image_too_large_drops_placement() {
         "warn missing from the log: {text}"
     );
 }
+
+/// Regression test for water-rs/hydroterm#66: the input closure runs
+/// `bump_frame` after handling an event that needs a redraw. `frame_tick`
+/// is the same signal the draw pass scopes on, and nami notifies watchers
+/// synchronously — so with the watcher live, the input call reenters the
+/// draw closure before returning. The pre-split single `RefCell` panicked
+/// here (`already borrowed`): the input closure still held its borrow of
+/// the one cell the draw closure needed. Drive a focus and a key event
+/// through a mounted, already-framed canvas; completing this test at all
+/// is the assertion.
+#[test]
+fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
+    use waterui::graphics::input::{Code, Key, Modifiers, SurfaceInputEvent};
+
+    let fx = limited_fixtures();
+    let surface = TermSurface::new(
+        fx.session,
+        fx.app,
+        Rc::new(RefCell::new(Palette::default())),
+        FontCollection::from_parley(parley::FontContext::new()),
+    );
+    let (canvas, _, _) = surface.into_canvas();
+    let mut view = mount_canvas_view(canvas);
+    // Frame once so the `frame_tick`/`size` scope watcher is live before
+    // input arrives.
+    record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
+
+    for event in [
+        SurfaceInputEvent::Focus(true),
+        SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Character("a".to_string()),
+            code: Code::KeyA,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        },
+        SurfaceInputEvent::Key {
+            pressed: false,
+            key: Key::Character("a".to_string()),
+            code: Code::KeyA,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        },
+        SurfaceInputEvent::TextInput(Str::from("a")),
+        SurfaceInputEvent::Focus(false),
+    ] {
+        view.input(&event);
+    }
+
+    // A normal frame still completes afterwards.
+    record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
+}
