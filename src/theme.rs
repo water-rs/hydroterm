@@ -162,40 +162,13 @@ impl Theme {
         }
     }
 
-    /// `theme = auto`: ask the desktop (freedesktop color-scheme via
-    /// gsettings when present); fall back to the default dark theme.
-    pub fn auto() -> Self {
-        if system_prefers_light() {
-            Self::hydroterm_light()
-        } else {
-            Self::hydroterm_dark()
+    /// `theme = auto`: resolve against the active system `ColorScheme`.
+    pub fn for_scheme(scheme: ColorScheme) -> Self {
+        match scheme {
+            ColorScheme::Light => Self::hydroterm_light(),
+            _ => Self::hydroterm_dark(),
         }
     }
-}
-
-/// Freedesktop color-scheme probe (gsettings); false when absent — KDE
-/// and most minimal WMs have no `color-scheme` key, matching `Theme::auto`.
-pub fn system_prefers_light() -> bool {
-    std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("prefer-light"))
-        .unwrap_or(false)
-}
-
-/// Freedesktop dark-scheme probe (gsettings); false when gsettings or
-/// the key is absent — resolving `auto` to light unless the desktop
-/// explicitly asks for dark. (Probing `prefer-light` instead falls back
-/// to dark on schema-less desktops, which put dark M3 chrome on a light
-/// `theme =` palette — the r44 contrast defect.)
-pub fn system_prefers_dark() -> bool {
-    std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("prefer-dark"))
-        .unwrap_or(false)
 }
 
 /// `window-theme` → the WaterUI color scheme installed into the environment
@@ -204,12 +177,14 @@ pub fn system_prefers_dark() -> bool {
 /// Reference semantics (`window-theme = auto|system|light|dark|ghostty`):
 /// `auto` picks light/dark from the *terminal background* luminance, not
 /// the desktop — a light `theme =` palette gets light chrome on a schema-
-/// less desktop (the r44 fix was exactly this, on the wrong trigger);
-/// `system` probes the desktop preference at call time so a config reload
-/// re-reads it; `ghostty` additionally seeds the M3 style from the
-/// terminal background at launch (`lib.rs::material_style`) — the scheme
-/// here keeps the env signal consistent for anything not token-driven.
-pub fn scheme_for(window_theme: &crate::config::WindowTheme, background: &Rgb) -> ColorScheme {
+/// less desktop; `system` follows the ambient platform `ColorScheme`
+/// reported by `waterui::theme::current_color_scheme`; `ghostty`
+/// additionally seeds the M3 style from the terminal background at launch.
+pub fn scheme_for(
+    window_theme: &crate::config::WindowTheme,
+    background: &Rgb,
+    system_scheme: ColorScheme,
+) -> ColorScheme {
     match window_theme {
         crate::config::WindowTheme::Light => ColorScheme::Light,
         crate::config::WindowTheme::Dark => ColorScheme::Dark,
@@ -220,13 +195,7 @@ pub fn scheme_for(window_theme: &crate::config::WindowTheme, background: &Rgb) -
                 ColorScheme::Light
             }
         }
-        crate::config::WindowTheme::System => {
-            if system_prefers_dark() {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            }
-        }
+        crate::config::WindowTheme::System => system_scheme,
     }
 }
 

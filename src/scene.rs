@@ -1,5 +1,5 @@
-//! Turn the terminal grid into Cherenkov commands: background runs, glyph
-//! runs with font fallback + ligature shaping, decorations (underline
+//! Turn the terminal grid into `waterui::canvas::Cx` commands: background runs,
+//! glyph runs with font fallback + ligature shaping, decorations (underline
 //! variants, strikethrough), the selection overlay, the cursor, and the
 //! scrollbar.
 
@@ -10,19 +10,16 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb};
-use waterui_graphics::cherenkov::kurbo::{Affine, BezPath, Rect, Shape};
-use waterui_graphics::cherenkov::{
-    Color, Draw, Extend, Glyph, GlyphRun, GlyphStyle, Group, ImageId, ImagePattern, Recorder, Srgb,
-    Stroke,
+use waterui::canvas::{
+    Cap, Cx, Extend, Glyph, GlyphRun, GlyphStyle, ImagePattern, ImageSource, Layer,
+    Line as CanvasLine, Path, Sampling, StrokeStyle,
 };
-use waterui_graphics::resources::RecordingResources;
+use waterui::layout::{Affine2, Point as UiPoint, Rect as UiRect, Size as UiSize};
 
 use crate::config::CellColor;
 use crate::fonts::TermFonts;
 use crate::palette::{Palette, working, working_alpha};
 use crate::terminal::EventProxy;
-use waterui_graphics::cherenkov::Sampling;
-use waterui_graphics::cherenkov::kurbo::Cap::Butt;
 
 /// Padding around the text area, in logical units (scaled to px at draw).
 pub const PADDING: f32 = 6.0;
@@ -49,13 +46,13 @@ pub struct HintSpan {
     pub label: usize,
 }
 
-/// `background-image` resolved for one frame: the registered image, the
-/// fit transform into surface space, the tiling mode and the draw
-/// opacity (a `Group` when < 1.0 — `ImagePattern` carries no alpha).
-#[derive(Clone, Copy)]
+/// `background-image` resolved for one frame: the semantic image source,
+/// the fit transform into surface space, the tiling mode and the draw
+/// opacity (a `Layer` when < 1.0 — `ImagePattern` carries no alpha).
+#[derive(Clone)]
 pub struct BgPaint {
-    pub image: ImageId,
-    pub transform: Affine,
+    pub image: ImageSource,
+    pub transform: Affine2,
     pub extend: Extend,
     pub opacity: f32,
 }
@@ -473,14 +470,22 @@ fn row_y(pad: f32, ch: f32, row: usize) -> f32 {
 /// edge against the base fill, leaving a hairline seam. Cell pitch is already
 /// an integer, so flooring both edges keeps every tiled region contiguous
 /// (cursor, decorations, and strokes keep their own sub-pixel geometry).
-fn rect(x: f32, y: f32, w: f32, h: f32) -> BezPath {
-    Rect::new(
-        f64::from(x).floor(),
-        f64::from(y).floor(),
-        f64::from(x + w).floor(),
-        f64::from(y + h).floor(),
+fn rect(x: f32, y: f32, w: f32, h: f32) -> UiRect {
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let x1 = (x + w).floor();
+    let y1 = (y + h).floor();
+    UiRect::new(
+        UiPoint::new(x0, y0),
+        UiSize::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
     )
-    .to_path(0.0)
+}
+
+fn subpixel_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> UiRect {
+    UiRect::new(
+        UiPoint::new(x0, y0),
+        UiSize::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+    )
 }
 
 /// Split a row into same-style runs; `break_cell` additionally splits
@@ -502,17 +507,18 @@ fn style_runs(row: &[CellData], break_cell: Option<usize>) -> Vec<(usize, usize,
     runs
 }
 
-/// Draw one frame into `recorder`. `term` stays locked by the caller.
+/// Draw one frame into `cx`. `term` stays locked by the caller.
 #[allow(clippy::too_many_lines)]
 /// Draw the terminal grid. `underlay`, when given, paints between the cell
 /// backgrounds/highlights and the text layer — used for z<0 kitty images.
+/// Returns the harvested [`CursorInfo`] and, when the cursor lies inside the
+/// visible viewport, its `(rect, resolved_color)` for custom shaders (#54).
 pub fn draw_term(
-    recorder: &mut Recorder,
-    resources: &mut RecordingResources<'_>,
+    cx: &mut Cx,
     term: &Term<EventProxy>,
     ctx: &mut DrawContext<'_>,
-    underlay: &mut dyn FnMut(&mut Recorder, &mut RecordingResources<'_>),
-) {
+    underlay: &mut dyn FnMut(&mut Cx),
+) -> (CursorInfo, Option<(UiRect, Rgb)>) {
     let m = ctx.fonts.metrics;
     let (cw, ch, padx, pady) = (m.cell_w, m.cell_h, ctx.pad_x, ctx.pad_y);
 
@@ -530,7 +536,7 @@ pub fn draw_term(
     } else {
         theme_bg
     };
-    recorder.fill(
+    cx.fill(
         rect(0.0, 0.0, ctx.width, ctx.height),
         working_alpha(default_bg, ctx.bg_opacity),
     );
@@ -538,20 +544,17 @@ pub fn draw_term(
     // -- `background-image` under the grid --------------------------------
     // Over the base fill, under cell backgrounds: cells on the default
     // bg skip their own fill so the image shows through unstyled text.
-    if let Some(bg) = ctx.bg_image {
-        let pattern = ImagePattern {
-            image: bg.image,
-            transform: bg.transform,
-            extend_x: bg.extend,
-            extend_y: bg.extend,
-            sampling: Sampling::default(),
-        };
+    if let Some(bg) = ctx.bg_image.clone() {
+        let pattern = ImagePattern::new(bg.image)
+            .transform(bg.transform)
+            .extend(bg.extend, bg.extend)
+            .sampling(Sampling::default());
         if bg.opacity < 1.0 {
-            recorder.group(Group::new().opacity(bg.opacity), |r| {
+            cx.layer(Layer::opacity(bg.opacity), |r| {
                 r.fill(rect(0.0, 0.0, ctx.width, ctx.height), pattern);
             });
         } else {
-            recorder.fill(rect(0.0, 0.0, ctx.width, ctx.height), pattern);
+            cx.fill(rect(0.0, 0.0, ctx.width, ctx.height), pattern);
         }
     }
 
@@ -569,22 +572,18 @@ pub fn draw_term(
             let x = col_x(padx, cw, start);
             let w = (end - start) as f32 * cw;
             let bgc = style.bg;
-            recorder.fill(rect(x, y, w, ch), working_alpha(bgc, ctx.cell_bg_opacity));
+            cx.fill(rect(x, y, w, ch), working_alpha(bgc, ctx.cell_bg_opacity));
         }
     }
 
     // -- `window-padding-color`: edge colors extended into the padding --
     if ctx.pad_mode != crate::config::WindowPaddingColor::Background {
-        paint_pad_extend(recorder, term, &grid, theme_bg, ctx);
+        paint_pad_extend(cx, term, &grid, theme_bg, ctx);
     }
 
     // -- Search highlights --------------------------------------------------
     for &(c0, c1, r) in ctx.search_matches {
         let active = ctx.search_active.contains(&(c0, c1, r));
-        // `search-(selected-)background` configures the match fill;
-        // Ghostty defaults are opaque golden `#FFE082` (candidates)
-        // and soft peach `#F2A57E` (focused). `cell-*` resolves
-        // against the span's first cell (the fill is one rect).
         let spec = if active {
             ctx.search_colors.selected_background
         } else {
@@ -606,7 +605,7 @@ pub fn draw_term(
                 }
             }
         };
-        recorder.fill(
+        cx.fill(
             rect(
                 col_x(padx, cw, c0),
                 row_y(pady, ch, r),
@@ -618,7 +617,7 @@ pub fn draw_term(
     }
 
     // -- Images below text --------------------------------------------------
-    underlay(recorder, resources);
+    underlay(cx);
 
     // -- Text ---------------------------------------------------------------
     for (row_i, row) in grid.rows.iter().enumerate() {
@@ -626,17 +625,13 @@ pub fn draw_term(
             continue;
         }
         let baseline_y = row_y(pady, ch, row_i) + m.baseline;
-        // `font-shaping-break = cursor`: break the run under the
-        // cursor so no ligature spans its cell (Ghostty default on).
         let break_cell =
             (ctx.shaping_break_cursor && row_i as i32 == cursor.row).then_some(cursor.col);
         for (start, end, style) in style_runs(row, break_cell) {
             draw_text_run(
-                recorder, resources, row, start, end, style, row_i, padx, pady, baseline_y, ctx,
+                cx, row, start, end, style, row_i, padx, pady, baseline_y, ctx,
             );
-            draw_decorations(
-                recorder, start, end, style, row_i, padx, ch, baseline_y, ctx,
-            );
+            draw_decorations(cx, start, end, style, row_i, padx, ch, baseline_y, ctx);
         }
     }
 
@@ -646,7 +641,7 @@ pub fn draw_term(
         for &(c0, c1, row) in ctx.hover_link {
             let x = col_x(padx, cw, c0);
             let y = row_y(pady, ch, row);
-            recorder.fill(
+            cx.fill(
                 rect(x, y + ch - 1.5, (c1 - c0) as f32 * cw, 1.5),
                 hover_line,
             );
@@ -654,72 +649,48 @@ pub fn draw_term(
     }
 
     // -- URL hints ------------------------------------------------------------
-    // Each hint is a small opaque badge over the URL's first cell(s) —
-    // theme accent background + accent foreground — the URL text itself
-    // stays fully readable (no wash over the span).
     if !ctx.hints.is_empty() || !ctx.hint_digits.is_empty() {
         let chip_bg = working(palette.accent);
         let span_line = working_alpha(palette.accent, 0.6);
         for h in ctx.hints {
             let label = h.label.to_string();
             let w = label.chars().count() as f32 * cw;
-            // Accent underline under every visible row part ties the
-            // badge to its link — including parts across a soft wrap —
-            // without washing out the text.
             for &(c0, c1, row) in &h.segments {
                 let x = col_x(padx, cw, c0);
                 let y = row_y(pady, ch, row);
                 let span_w = (c1 - c0) as f32 * cw;
-                recorder.fill(rect(x, y + ch - 1.5, span_w, 1.5), span_line);
+                cx.fill(rect(x, y + ch - 1.5, span_w, 1.5), span_line);
             }
             let &(bc, _, brow) = &h.segments[0];
             let x = col_x(padx, cw, bc);
             let y = row_y(pady, ch, brow);
-            recorder.fill(rect(x, y, w, ch), chip_bg);
-            draw_chip_text(
-                recorder,
-                resources,
-                &label,
-                x,
-                y + m.baseline,
-                palette.accent_fg,
-                ctx,
-            );
+            cx.fill(rect(x, y, w, ch), chip_bg);
+            draw_chip_text(cx, &label, x, y + m.baseline, palette.accent_fg, ctx);
         }
         if !ctx.hint_digits.is_empty() {
             let label = format!("open: {}", ctx.hint_digits);
             let y = ctx.height - ch - 4.0;
             let w = label.chars().count() as f32 * cw;
-            recorder.fill(rect(4.0, y, w, ch), chip_bg);
-            draw_chip_text(
-                recorder,
-                resources,
-                &label,
-                4.0,
-                y + m.baseline,
-                palette.accent_fg,
-                ctx,
-            );
+            cx.fill(rect(4.0, y, w, ch), chip_bg);
+            draw_chip_text(cx, &label, 4.0, y + m.baseline, palette.accent_fg, ctx);
         }
     }
 
     // -- Cursor --------------------------------------------------------------
-    draw_cursor(recorder, &grid, &cursor, ctx, mode);
+    let cursor_uniform = draw_cursor(cx, &grid, &cursor, ctx, mode);
 
     // -- IME preedit ----------------------------------------------------------
     let preedit = ctx.preedit.clone();
     if let Some((text, caret)) = preedit {
-        draw_preedit(recorder, resources, &text, caret, &cursor, ctx);
+        draw_preedit(cx, &text, caret, &cursor, ctx);
     }
 
     // -- Scrollbar ------------------------------------------------------------
-    draw_scrollbar(recorder, ctx);
+    draw_scrollbar(cx, ctx);
 
     // -- Bell flash -----------------------------------------------------------
-    // Full-pane step flash in the theme's foreground colour — visible on
-    // light and dark palettes alike (kitty `visual_bell` shape).
     if ctx.bell_flash > 0.0 {
-        recorder.fill(
+        cx.fill(
             rect(0.0, 0.0, ctx.width, ctx.height),
             working_alpha(
                 ctx.bell_color.unwrap_or(ctx.palette.foreground),
@@ -729,21 +700,20 @@ pub fn draw_term(
     }
 
     // -- Bell border ----------------------------------------------------------
-    // `bell-features` `border` — a ring around the alerted pane that stays
-    // up until it is re-focused or receives input (Ghostty).
     if ctx.bell_border {
-        recorder.stroke(
-            rect(1.5, 1.5, ctx.width - 1.5, ctx.height - 1.5).to_path(0.0),
-            Stroke::new(3.0),
+        cx.stroke(
+            rect(
+                1.5,
+                1.5,
+                (ctx.width - 3.0).max(0.0),
+                (ctx.height - 3.0).max(0.0),
+            ),
+            StrokeStyle::new(3.0),
             working(ctx.bell_color.unwrap_or(ctx.palette.accent)),
         );
     }
 
     // -- OSC 9;4 progress (`progress-style`) ----------------------------------
-    // A 3px bar along the pane's bottom edge — the Ghostty surface's
-    // progress channel. States: 1 normal / 2 error / 3 indeterminate /
-    // 4 warning; the bar fills to `percent` for the deterministic states
-    // and runs full-width at half alpha while indeterminate.
     if let Some((state, pct)) = ctx.progress {
         let (color, frac, alpha) = match state {
             2 => (palette.at(9), f32::from(pct).min(100.0) / 100.0, 0.9),
@@ -751,11 +721,13 @@ pub fn draw_term(
             4 => (palette.at(11), f32::from(pct).min(100.0) / 100.0, 0.9),
             _ => (palette.accent, f32::from(pct).min(100.0) / 100.0, 0.9),
         };
-        recorder.fill(
+        cx.fill(
             rect(0.0, ctx.height - 3.0, ctx.width * frac, 3.0),
             working_alpha(color, alpha),
         );
     }
+
+    (cursor, cursor_uniform)
 }
 
 /// Shape one style run through the host's parley stack and emit one scene
@@ -764,8 +736,7 @@ pub fn draw_term(
 /// keeps every glyph at its grid position (ligatures included).
 #[allow(clippy::too_many_arguments)]
 fn draw_text_run(
-    recorder: &mut Recorder,
-    resources: &mut RecordingResources<'_>,
+    cx: &mut Cx,
     row: &[CellData],
     start: usize,
     end: usize,
@@ -822,7 +793,6 @@ fn draw_text_run(
                         id: g.id,
                         x: cell_x + pen + g.x,
                         y: g.y,
-                        transform: None,
                     });
                     pen += g.advance;
                 }
@@ -831,29 +801,27 @@ fn draw_text_run(
                 continue;
             }
 
-            let font = ctx.fonts.font_id(resources, run.font());
+            let font = ctx.fonts.font(run.font());
             let synthesis = crate::fonts::RunStyle::from(run.synthesis());
-            let mut transform = Affine::translate((0.0, baseline_y as f64));
-            if ctx.font_synthetic_italic
-                && let Some(deg) = synthesis.skew
-            {
-                transform *= Affine::skew(f64::from(-deg).to_radians(), 0.0);
-            }
+            let shear_x = if ctx.font_synthetic_italic {
+                synthesis.skew.map_or(0.0, |deg| (-deg).to_radians().tan())
+            } else {
+                0.0
+            };
+            let transform = Affine2::new(1.0, 0.0, shear_x, 1.0, 0.0, baseline_y);
             let out = GlyphRun {
                 font,
                 size: run.font_size(),
-                coords: Arc::from(run.normalized_coords()),
+                coords: run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits() as f32 / 16384.0)
+                    .collect(),
                 glyphs: Arc::from(glyphs.as_slice()),
                 style: GlyphStyle::Fill,
             };
-            // The run's affine (baseline + italic skew) wraps the glyphs:
-            // `GlyphRun` positions stay in un-transformed local space.
-            recorder.transform(transform, |r| r.glyphs(out.clone(), paint));
+            cx.transform(transform, |r| r.glyphs(out.clone(), paint));
 
-            // Faux bold: redraw with a half-cell-fraction offset, like the
-            // offset emboldening native text stacks apply. `font-thicken`
-            // applies the same overdraw to every run, scaled by
-            // `font-thicken-strength`.
             let synth_dx: f32 = if synthesis.embolden && ctx.font_synthetic_bold {
                 0.6
             } else {
@@ -861,8 +829,8 @@ fn draw_text_run(
             };
             let dx = synth_dx.max(ctx.font_thicken);
             if dx > 0.0 {
-                recorder.transform(Affine::translate((f64::from(dx), baseline_y as f64)), |r| {
-                    r.glyphs(out.clone(), paint)
+                cx.transform(Affine2::translate(dx, baseline_y), |r| {
+                    r.glyphs(out.clone(), paint);
                 });
             }
         }
@@ -872,7 +840,7 @@ fn draw_text_run(
 /// Underline + strikethrough for one style run.
 #[allow(clippy::too_many_arguments)]
 fn draw_decorations(
-    recorder: &mut Recorder,
+    cx: &mut Cx,
     start: usize,
     end: usize,
     style: StyleKey,
@@ -888,56 +856,39 @@ fn draw_decorations(
     let w = (end - start) as f32 * cw;
     let paint = working(style.ul_color.unwrap_or(style.fg));
 
-    let stroke_w = (m.stroke * ctx.underline_adjust.1).max(1.0) as f64;
-    let underline_y = baseline_y as f64 + m.underline_pos as f64 + ctx.underline_adjust.0 as f64;
-    // Straight decorations are square-ended rects centered on the line y, so
-    // the run's first and last cells bound them exactly.
-    let band = |y: f64| {
-        Rect::new(
-            x as f64,
-            y - stroke_w / 2.0,
-            (x + w) as f64,
-            y + stroke_w / 2.0,
-        )
-    };
+    let stroke_w = (m.stroke * ctx.underline_adjust.1).max(1.0);
+    let underline_y = baseline_y + m.underline_pos + ctx.underline_adjust.0;
+    let band = |y: f32| subpixel_rect(x, y - stroke_w / 2.0, x + w, y + stroke_w / 2.0);
 
     if style.deco & DECO_UNDERLINE != 0 {
-        let p = band(underline_y).to_path(0.0);
-        recorder.fill(p, paint);
+        cx.fill(band(underline_y), paint);
     }
     if style.deco & DECO_DOUBLE != 0 {
         for dy in [0.0, stroke_w * 2.0] {
-            let p = band(underline_y + dy).to_path(0.0);
-            recorder.fill(p, paint);
+            cx.fill(band(underline_y + dy), paint);
         }
     }
     if style.deco & DECO_CURL != 0 {
-        // Squiggly underline: ~1.5px amplitude, half-cell period. Butt caps so
-        // the path ends inside the run's cells.
-        let mut p = BezPath::new();
-        p.move_to((x as f64, underline_y));
-        let period = cw as f64 * 0.9;
-        let amp = (m.stroke * 1.2).max(1.5) as f64;
-        let mut xx = x as f64;
+        let mut p = Path::builder().move_to(UiPoint::new(x, underline_y));
+        let period = cw * 0.9;
+        let amp = (m.stroke * 1.2).max(1.5);
+        let mut xx = x;
         let mut up = true;
-        while xx < (x + w) as f64 {
-            let nx = (xx + period / 2.0).min((x + w) as f64);
+        while xx < x + w {
+            let nx = (xx + period / 2.0).min(x + w);
             let ny = if up {
                 underline_y - amp
             } else {
                 underline_y + amp * 0.4
             };
-            p.quad_to(((xx + nx) / 2.0, ny), (nx, underline_y));
+            p = p.quad_to(
+                UiPoint::new((xx + nx) / 2.0, ny),
+                UiPoint::new(nx, underline_y),
+            );
             xx = nx;
             up = !up;
         }
-        recorder.stroke(
-            p,
-            Stroke::new(stroke_w)
-                .with_start_cap(Butt)
-                .with_end_cap(Butt),
-            paint,
-        );
+        cx.stroke(p.build(), StrokeStyle::new(stroke_w).cap(Cap::Butt), paint);
     }
     if style.deco & (DECO_DOTTED | DECO_DASHED) != 0 {
         let dash = if style.deco & DECO_DOTTED != 0 {
@@ -945,92 +896,90 @@ fn draw_decorations(
         } else {
             vec![stroke_w * 3.0, stroke_w * 2.0]
         };
-        let mut p = BezPath::new();
-        p.move_to((x as f64, underline_y));
-        p.line_to(((x + w) as f64, underline_y));
-        recorder.stroke(p, Stroke::new(stroke_w).with_dashes(0.0, dash), paint);
+        cx.stroke(
+            CanvasLine::new(
+                UiPoint::new(x, underline_y),
+                UiPoint::new(x + w, underline_y),
+            ),
+            StrokeStyle::new(stroke_w).dash(dash, 0.0),
+            paint,
+        );
     }
     if style.deco & DECO_STRIKE != 0 {
-        let y = baseline_y as f64 - m.strikeout_pos as f64 - ctx.strikethrough_adjust.0 as f64;
-        let w_stroke = (m.stroke * ctx.strikethrough_adjust.1).max(1.0) as f64;
-        let p = Rect::new(
-            x as f64,
-            y - w_stroke / 2.0,
-            (x + w) as f64,
-            y + w_stroke / 2.0,
-        )
-        .to_path(0.0);
-        recorder.fill(p, paint);
+        let y = baseline_y - m.strikeout_pos - ctx.strikethrough_adjust.0;
+        let w_stroke = (m.stroke * ctx.strikethrough_adjust.1).max(1.0);
+        cx.fill(
+            subpixel_rect(x, y - w_stroke / 2.0, x + w, y + w_stroke / 2.0),
+            paint,
+        );
     }
 }
 
-/// Draw the cursor over its cell.
+/// Draw the cursor over its cell, returning `(cursor_rect, resolved_color)`
+/// when the cursor lies inside the visible viewport.
 fn draw_cursor(
-    recorder: &mut Recorder,
-    _grid: &Grid,
+    cx: &mut Cx,
+    grid: &Grid,
     cursor: &CursorInfo,
     ctx: &mut DrawContext<'_>,
     _mode: TermMode,
-) {
+) -> Option<(UiRect, Rgb)> {
     if cursor.row < 0 || cursor.row as usize >= ctx.scroll.screen_lines {
-        return;
+        return None;
     }
     let m = ctx.fonts.metrics;
     let (cw, ch, padx, pady) = (m.cell_w, m.cell_h, ctx.pad_x, ctx.pad_y);
     let row = cursor.row as usize;
     let x = col_x(padx, cw, cursor.col);
     let y = row_y(pady, ch, row);
+    let resolved_rgb = match ctx.cursor_color {
+        Some(spec) => grid
+            .rows
+            .get(row)
+            .and_then(|r| r.get(cursor.col))
+            .map_or(ctx.palette.cursor, |cd| {
+                spec.resolve(cd.style.fg, cd.style.bg)
+            }),
+        None => ctx.palette.cursor,
+    };
     let paint = working(ctx.palette.cursor);
 
-    match cursor.shape {
-        CursorShape::Hidden => {}
+    let cursor_rect = match cursor.shape {
+        CursorShape::Hidden => return None,
         CursorShape::Block => {
             if !ctx.focused {
-                // Hollow outline for an unfocused surface.
-                let r = Rect::new(
-                    x as f64 + 0.5,
-                    y as f64 + 0.5,
-                    (x + cw) as f64 - 0.5,
-                    (y + ch) as f64 - 0.5,
-                );
-                recorder.stroke(r.to_path(0.0), Stroke::new(1.0), paint);
+                let r = subpixel_rect(x + 0.5, y + 0.5, x + cw - 0.5, y + ch - 0.5);
+                cx.stroke(r, StrokeStyle::new(1.0), paint);
             }
-            // Focused: the block was painted as the cell bg during harvest
-            // when (blink_on || !blinking); in the blink-off phase nothing is
-            // drawn, so hollow only ever means unfocused.
+            UiRect::new(UiPoint::new(x, y), UiSize::new(cw, ch))
         }
         CursorShape::Underline => {
+            let t = (3.0 * ctx.cursor_thickness * ctx.cursor_height).clamp(1.0, ch);
             if ctx.blink_on || !cursor.blinking {
-                let t = (3.0 * ctx.cursor_thickness * ctx.cursor_height).clamp(1.0, ch);
-                recorder.fill(rect(x, y + ch - t, cw, t), paint);
+                cx.fill(rect(x, y + ch - t, cw, t), paint);
             }
+            UiRect::new(UiPoint::new(x, y + ch - t), UiSize::new(cw, t))
         }
         CursorShape::Beam => {
+            let t = (2.0 * ctx.cursor_thickness).max(1.0);
+            let h = (ch * ctx.cursor_height).min(ch);
             if ctx.blink_on || !cursor.blinking {
-                let t = (2.0 * ctx.cursor_thickness).max(1.0);
-                // `adjust-cursor-height` shrinks the beam from the cell
-                // height upward (bottom-anchored); it can only shrink,
-                // not exceed the cell.
-                let h = (ch * ctx.cursor_height).min(ch);
-                recorder.fill(rect(x, y + ch - h, t, h), paint);
+                cx.fill(rect(x, y + ch - h, t, h), paint);
             }
+            UiRect::new(UiPoint::new(x, y + ch - h), UiSize::new(t, h))
         }
         CursorShape::HollowBlock => {
-            let r = Rect::new(
-                x as f64 + 0.5,
-                y as f64 + 0.5,
-                (x + cw) as f64 - 0.5,
-                (y + ch) as f64 - 0.5,
-            );
-            recorder.stroke(r.to_path(0.0), Stroke::new(1.0), paint);
+            let r = subpixel_rect(x + 0.5, y + 0.5, x + cw - 0.5, y + ch - 0.5);
+            cx.stroke(r, StrokeStyle::new(1.0), paint);
+            UiRect::new(UiPoint::new(x, y), UiSize::new(cw, ch))
         }
-    }
+    };
+    Some((cursor_rect, resolved_rgb))
 }
 
 /// IME preedit drawn at the caret with an underline.
 fn draw_preedit(
-    recorder: &mut Recorder,
-    resources: &mut RecordingResources<'_>,
+    cx: &mut Cx,
     text: &str,
     _caret: usize,
     cursor: &CursorInfo,
@@ -1044,12 +993,9 @@ fn draw_preedit(
     let baseline_y = row_y(pady, ch, cursor.row as usize) + m.baseline;
     let x0 = col_x(padx, cw, cursor.col);
 
-    // Shape the preedit like any other run; the chip is sized off the total
-    // advance so the composed text always has a backdrop.
     let layout = ctx.fonts.shape_run(text, false, false);
     let paint = working(ctx.palette.foreground);
 
-    // Collect positioned glyphs per parley run; pen advances across runs.
     let mut pen = 0.0f32;
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut glyphs: Vec<Glyph> = Vec::new();
@@ -1064,7 +1010,6 @@ fn draw_preedit(
                     id: g.id,
                     x: x0 + pen + g.x,
                     y: g.y,
-                    transform: None,
                 });
                 pen += g.advance;
             }
@@ -1073,7 +1018,7 @@ fn draw_preedit(
     }
 
     let w = pen.max(cw);
-    recorder.fill(
+    cx.fill(
         rect(x0, baseline_y - m.baseline, w, ch),
         working_alpha(
             ctx.palette
@@ -1092,30 +1037,37 @@ fn draw_preedit(
             let (start, end) = runs[idx];
             idx += 1;
             let run = gr.run();
-            let font = ctx.fonts.font_id(resources, run.font());
+            let font = ctx.fonts.font(run.font());
             let out = GlyphRun {
                 font,
                 size: run.font_size(),
-                coords: Arc::from(run.normalized_coords()),
+                coords: run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits() as f32 / 16384.0)
+                    .collect(),
                 glyphs: Arc::from(&glyphs[start..end]),
                 style: GlyphStyle::Fill,
             };
-            recorder.transform(Affine::translate((0.0, baseline_y as f64)), |r| {
+            cx.transform(Affine2::translate(0.0, baseline_y), |r| {
                 r.glyphs(out, paint);
             });
         }
     }
-    let mut p = BezPath::new();
-    p.move_to((x0 as f64, (baseline_y + m.underline_pos) as f64));
-    p.line_to(((x0 + w) as f64, (baseline_y + m.underline_pos) as f64));
-    recorder.stroke(p, Stroke::new(1.0), paint);
+    cx.stroke(
+        CanvasLine::new(
+            UiPoint::new(x0, baseline_y + m.underline_pos),
+            UiPoint::new(x0 + w, baseline_y + m.underline_pos),
+        ),
+        StrokeStyle::new(1.0),
+        paint,
+    );
 }
 
 /// Small text drawn inside a chip — same `shape_run` + `GlyphRun` path
 /// as the IME preedit, without the underline stroke.
 fn draw_chip_text(
-    recorder: &mut Recorder,
-    resources: &mut RecordingResources<'_>,
+    cx: &mut Cx,
     text: &str,
     x0: f32,
     baseline_y: f32,
@@ -1138,7 +1090,6 @@ fn draw_chip_text(
                     id: g.id,
                     x: x0 + pen + g.x,
                     y: g.y,
-                    transform: None,
                 });
                 pen += g.advance;
             }
@@ -1154,15 +1105,19 @@ fn draw_chip_text(
             let (start, end) = runs[idx];
             idx += 1;
             let run = gr.run();
-            let font = ctx.fonts.font_id(resources, run.font());
+            let font = ctx.fonts.font(run.font());
             let out = GlyphRun {
                 font,
                 size: run.font_size(),
-                coords: Arc::from(run.normalized_coords()),
+                coords: run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits() as f32 / 16384.0)
+                    .collect(),
                 glyphs: Arc::from(&glyphs[start..end]),
                 style: GlyphStyle::Fill,
             };
-            recorder.transform(Affine::translate((0.0, baseline_y as f64)), |r| {
+            cx.transform(Affine2::translate(0.0, baseline_y), |r| {
                 r.glyphs(out, paint);
             });
         }
@@ -1170,7 +1125,7 @@ fn draw_chip_text(
 }
 
 /// Thin scrollbar at the right edge when scrollback exists.
-fn draw_scrollbar(recorder: &mut Recorder, ctx: &DrawContext<'_>) {
+fn draw_scrollbar(cx: &mut Cx, ctx: &DrawContext<'_>) {
     let s = &ctx.scroll;
     if s.history_size == 0 {
         return;
@@ -1182,9 +1137,16 @@ fn draw_scrollbar(recorder: &mut Recorder, ctx: &DrawContext<'_>) {
     let track_h = ctx.height;
     let bar_h = (track_h * frac).max(24.0);
     let bar_y = track_h * thumb_top;
-    recorder.fill(
+    cx.fill(
         rect(ctx.width - 4.0, bar_y, 3.0, bar_h),
-        Color::<Srgb>::new([1.0, 1.0, 1.0, 0.25]).to_working(),
+        working_alpha(
+            Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            0.25,
+        ),
     );
 }
 
@@ -1223,7 +1185,7 @@ pub(crate) fn pad_vertical_ok(
 /// Paint the padding strips with the adjacent cells' colors
 /// (`window-padding-color = extend|extend-always`).
 fn paint_pad_extend(
-    recorder: &mut Recorder,
+    cx: &mut Cx,
     term: &Term<EventProxy>,
     grid: &Grid,
     theme_bg: Rgb,
@@ -1245,7 +1207,7 @@ fn paint_pad_extend(
         if padx > 0.0 {
             let bg = row[0].style.bg;
             if bg != theme_bg {
-                recorder.fill(
+                cx.fill(
                     rect(0.0, y, padx, ch),
                     working_alpha(bg, ctx.cell_bg_opacity),
                 );
@@ -1254,7 +1216,7 @@ fn paint_pad_extend(
         if grid_right < ctx.width {
             let bg = row[row.len() - 1].style.bg;
             if bg != theme_bg {
-                recorder.fill(
+                cx.fill(
                     rect(grid_right, y, ctx.width - grid_right, ch),
                     working_alpha(bg, ctx.cell_bg_opacity),
                 );
@@ -1294,7 +1256,7 @@ fn paint_pad_extend(
             }
             let x = col_x(padx, cw, start);
             let w = (end - start) as f32 * cw;
-            recorder.fill(
+            cx.fill(
                 rect(x, band_top, w, h),
                 working_alpha(style.bg, ctx.cell_bg_opacity),
             );
@@ -1311,7 +1273,7 @@ fn paint_pad_extend(
                 ),
             ] {
                 if cell.style.bg != theme_bg {
-                    recorder.fill(
+                    cx.fill(
                         rect(x0, band_top, w0, h),
                         working_alpha(cell.style.bg, ctx.cell_bg_opacity),
                     );

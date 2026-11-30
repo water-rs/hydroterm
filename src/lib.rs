@@ -22,20 +22,18 @@ mod kitty;
 mod mouse;
 mod osctap;
 mod palette;
-mod quickterm;
 mod scene;
+mod shader;
 mod surface;
 mod terminal;
 mod theme;
-#[cfg(not(target_os = "android"))]
-mod xcursor;
 
 use crate::app::AppState;
 use waterui::Plugin;
-use waterui::app::{App, LastWindowPolicy};
+use waterui::app::{App, AppMenuBar, LastWindowPolicy, Quit, Windows};
+use waterui::log;
 use waterui::prelude::*;
 use waterui::theme::Theme;
-use waterui::window::Window;
 use waterui::window::WindowState::{Fullscreen, Maximized};
 
 /// `hydroterm [--config PATH] [-e|-- COMMAND...] [+ACTION]`
@@ -86,12 +84,12 @@ fn cli_action(name: &str, config_path: Option<&std::path::Path>) -> ! {
             let (cfg, errs) = crate::config::AppConfig::load(&path);
             let _ = writeln!(out, "# {}\n{cfg:#?}", path.display());
             for e in errs {
-                eprintln!("{e}");
+                log::error!("hydroterm config: {e}");
             }
             0
         }
         _ => {
-            eprintln!(
+            log::error!(
                 "hydroterm: unknown action '+{name}' — have: +list-themes, +list-actions, +show-config"
             );
             1
@@ -101,77 +99,29 @@ fn cli_action(name: &str, config_path: Option<&std::path::Path>) -> ! {
     std::process::exit(code);
 }
 
-/// The `App` every hydrolysis entry point builds: one custom window whose
-/// state, style and geometry come from the loaded config. `hydroterm`'s own
-/// binary calls this too; the `water`-generated backend's `main` receives it
-/// through the `{{crate}}::app(env)` contract.
-pub fn app(env: Environment) -> App {
+/// The `App` every hydrolysis entry point builds: primary window, single-instance
+/// quick-terminal window, and dynamic `WindowChannel` for additional windows.
+pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
     let mut env = env;
     let (config_path, command) = cli();
-    let state = app::AppState::new(config_path, command, app::Instance::new());
-    // water-rs/cli#188: the app gives the runtime its color scheme through
-    // the Environment — a `Computed` driven by `window-theme`, so a config
-    // reload flips the chrome scheme without a restart. Requires hydrolysis
-    // >= e00b1f0 (#206: framework defaults < style tokens < app env).
+    let (instance, window_channel) = app::Instance::new_with_channel();
+    // Observe the ambient desktop/OS color scheme BEFORE installing our own
+    // `Theme::color_scheme` override on `env`.
+    instance.bind_ambient_color_scheme(&env);
+    instance.install_quit_handle(env.get::<Quit>().cloned());
+    let state = AppState::new(config_path, command, instance.clone());
     Plugin::install(
         Theme::new().color_scheme(state.window_scheme.clone()),
         &mut env,
     );
-    let title = state.window_title.clone();
-    let window = Window::new(title, state.window_state.clone(), {
-        let state = state.clone();
-        move || app::app_root(state.clone())
-    })
-    .style(state.window_style.clone())
-    // `toggle_window_float_on_top` flips the shared binding; the
-    // runner diffs `level` each pump (`Window::level`).
-    .level(state.window_level.clone())
-    .background(state.window_background.clone());
-    let mut window = window;
-    // `bell-features = attention` writes `Some(UserAttention)` here;
-    // the runner maps it to the WM's demands-attention hint and
-    // clears it on focus.
-    window.attention = state.attention.clone();
-    // `window-step-resize` (Ghostty default on): the WM sees
-    // cell-sized resize increments, so interactive resizes snap to
-    // the grid (`Window::resize_increments`).
-    if state.config(|c| c.window_step_resize) {
-        window = window.resize_increments(state.cell_size.clone());
-    }
-    // `class =` — X11 WM_CLASS / Wayland app_id (water-rs/waterui#1291).
-    let window = if let Some(cls) = state.config(|c| c.app_class.clone()) {
-        window.app_id(Str::from(cls))
-    } else {
-        window
-    };
-    // `x11-instance-name` — the WM_CLASS instance half
-    // (`Window::instance_name`, water-rs/hydrolysis#70 fix).
-    let window = if let Some(inst) = state.config(|c| c.x11_instance_name.clone()) {
-        window.instance_name(Str::from(inst))
-    } else {
-        window
-    };
-    // Window geometry: `window-save-state` restores the persisted frame;
-    // otherwise `window-width`/`window-height` adjust the seeded 800x600
-    // and `window-position-x`/`y` the origin (shared with `new_window`;
-    // position before map is dropped by the WM anyway, hydrolysis#105).
-    AppState::apply_launch_geometry(&state, &window);
-    *state.window_frame.borrow_mut() = Some(window.frame.clone());
-    // `window-fullscreen`: every window starts fullscreen (same binding
-    // F11 toggles, so it can be toggled back out).
+    let window = AppState::build_terminal_window(&state);
+    let quick_window = state.quick_window();
     if state.config(|c| c.window_fullscreen) {
         state.window_state.set(Fullscreen);
     }
-    // `maximize` — launch the first window maximized (Ghostty).
     if state.config(|c| c.maximize && c.initial_window) {
         state.window_state.set(Maximized);
     }
-    // `LastWindowPolicy`: the runner's default `Quit` ends the event
-    // loop when the last window closes — correct only when
-    // `quit-after-last-window-closed` applies with no delay. A
-    // `false` config, a delay (our timer exits the process itself),
-    // or a zero-window launch (`initial-window = false` must not
-    // quit at mount) all need `StayResident`.
     let policy = if !state.config(|c| c.initial_window)
         || !state.config(|c| c.quit_after_last_window_closed)
         || state.config(|c| c.quit_after_last_window_closed_delay.is_some())
@@ -180,31 +130,30 @@ pub fn app(env: Environment) -> App {
     } else {
         LastWindowPolicy::Quit
     };
-    let app = App::new_with_windows([window], env)
+    let quit_instance = instance.clone();
+    let term_instance = instance;
+    let phase_state = state.clone();
+    let app = App::new(env)
+        .window(window)
+        .window(quick_window)
+        .window(window_channel)
         .on_last_window_closed(policy)
-        // `.state(&state)` makes `AppState` extractable in every
-        // application-scoped handler — the menu commands and the
-        // termination hook below both take it as a bare parameter.
         .state(&state)
-        // `on_terminate` runs once before the runner tears down, from
-        // every quit path (⌘Q, the menu, a platform gesture, the
-        // last-window policy): the sessions shut down inside the
-        // framework's termination machine instead of a `process::exit`.
-        .on_terminate(|state: app::AppState| async move {
-            state.shutdown_sessions();
+        .on_phase_change(move |phase: waterui::app::AppPhase| {
+            let st = phase_state.clone();
+            async move {
+                if phase == waterui::app::AppPhase::Active {
+                    st.start_quick_listener();
+                }
+            }
+        })
+        .on_quit_request(move || {
+            let inst = quit_instance.clone();
+            async move { inst.confirm_quit_request().await }
+        })
+        .on_terminate(move || async move {
+            term_instance.shutdown_all_sessions();
         });
-    // macOS menu bar: File (New Window/Tab/Close), Edit (Copy/Paste),
-    // View (Toggle Quick Terminal) — each wired to the same TermAction
-    // as its keybind. No Quit entry: the framework's standard app menu
-    // carries the one `Quit hydroterm` item, routed through
-    // `Quit::request` into the hook above (a hand-declared ⌘Q command
-    // is rejected by the menu validator). `NSApp.mainMenu` survives
-    // the windowless StayResident state, so New Window and Toggle Quick
-    // Terminal stay reachable with zero windows (the F12 grab is
-    // X11-only). Not armed elsewhere: no menu surface exists on
-    // Linux/Windows here, and these chords are super — arming them on
-    // the shortcut registry would shadow the window manager's own
-    // super bindings.
     #[cfg(target_os = "macos")]
     let app = app.menu_bar(menus());
     app
@@ -218,7 +167,7 @@ pub fn app(env: Environment) -> App {
 /// makes New Window / Toggle Quick Terminal / Quit work with zero
 /// windows. The handlers take `AppState` from `App::state(&state)`.
 #[cfg(target_os = "macos")]
-fn menus() -> Vec<Menu> {
+fn menus() -> impl waterui::component::MenuBarView {
     use crate::keys::TermAction;
     let cmd = |label: &'static str, shortcut: Shortcut, action: TermAction| {
         label
@@ -228,7 +177,7 @@ fn menus() -> Vec<Menu> {
             })
             .shortcut(shortcut)
     };
-    vec![
+    (
         Menu::new(
             "File",
             (
@@ -238,8 +187,6 @@ fn menus() -> Vec<Menu> {
                     TermAction::NewWindow,
                 ),
                 cmd("New Tab", Shortcut::new('t').command(), TermAction::NewTab),
-                // ⌘W is `close_surface` in the Ghostty Darwin table —
-                // a sole surface takes its tab (and window) with it.
                 cmd(
                     "Close",
                     Shortcut::new('w').command(),
@@ -269,7 +216,7 @@ fn menus() -> Vec<Menu> {
                 ),
             ),
         ),
-    ]
+    )
 }
 
 /// The M3 style for `run()`/`water run`: `window-theme = ghostty` seeds
@@ -306,7 +253,7 @@ pub fn material_style() -> hydrolysis_m3::Material3 {
 /// environment; `material_style()` picks the seed on both paths.
 #[cfg(not(target_os = "android"))]
 pub fn run() {
-    hydrolysis::run(app(Environment::new()), material_style());
+    hydrolysis::run(app, Environment::new(), material_style());
 }
 
 /// The Android entry: the APK host loads this library and registers the

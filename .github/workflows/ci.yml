@@ -20,6 +20,7 @@ jobs:
         uses: water-rs/.github/.github/actions/setup-linux-deps@main
         with:
           profile: minimal
+          gpu: "true"
           runtime-fonts: "false"
           extra: "openssl"
 
@@ -38,8 +39,8 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Set up stow build cache
+        uses: water-rs/stow@main
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -71,8 +72,8 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Set up stow build cache
+        uses: water-rs/stow@main
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings

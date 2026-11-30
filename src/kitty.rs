@@ -13,12 +13,10 @@
 //! placements), `t=t` shared memory, `t=o` file-descriptor passing,
 //! `a=f` frame animation, `C=`/`o=`/`H=`/`V=`/relative extents.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use waterui_graphics::Registered;
-use waterui_graphics::cherenkov::ImageId;
-use waterui_graphics::{ImageData, Rgba8};
+use waterui::canvas::{ImageSource, PixelBuffer, PixelFormat};
 
 /// One decoded `G...;payload` command.
 pub struct KittyCmd {
@@ -98,13 +96,52 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A validated RGBA8 pixel payload plus its semantic [`ImageSource`] for
+/// [`waterui::canvas::Canvas`]. Clones share both the pixel buffer and the
+/// target registration.
+#[derive(Clone, Debug)]
+pub struct KittyPixels {
+    bytes: Arc<[u8]>,
+    width: u32,
+    height: u32,
+    source: ImageSource,
+}
+
+impl KittyPixels {
+    pub fn new(width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Result<Self, String> {
+        let bytes: Arc<[u8]> = bytes.into();
+        let buffer = PixelBuffer::new(width, height, PixelFormat::Rgba8, Arc::clone(&bytes));
+        let source = ImageSource::new(buffer).map_err(|e| e.to_string())?;
+        Ok(Self {
+            bytes,
+            width,
+            height,
+            source,
+        })
+    }
+
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub const fn source(&self) -> &ImageSource {
+        &self.source
+    }
+}
+
 /// A placed image: absolute buffer row + column at transmit time.
 pub struct KittyImage {
     pub id: u32,
-    /// RGBA pixel data, registered with the scene engine on first draw.
-    pub data: ImageData<Rgba8>,
-    /// Engine-side registration, filled by the first recording that draws it.
-    pub registered: OnceCell<Registered<ImageId>>,
+    /// Validated RGBA pixel data and semantic `Canvas` image source.
+    pub data: KittyPixels,
     /// Absolute line index (same convention as prompt marks).
     pub line: i64,
     pub col: usize,
@@ -122,9 +159,9 @@ pub struct KittyImage {
 
 /// A transmitted image payload kept by id — `a=p` placements draw
 /// from it without re-sending data. The buffer was validated at decode
-/// time, so the stored form is `ImageData` itself.
+/// time, so the stored form is [`KittyPixels`] itself.
 struct StoredImage {
-    data: ImageData<Rgba8>,
+    data: KittyPixels,
 }
 
 /// Per-session image store + in-flight chunked transmission.
@@ -372,7 +409,7 @@ impl KittyStore {
         let Some((px, w, h)) = rgba else {
             return Err("EINVAL:decode".to_string());
         };
-        let mut data = ImageData::<Rgba8>::new(w, h, px).map_err(|e| format!("EINVAL:{e}"))?;
+        let mut data = KittyPixels::new(w, h, px).map_err(|e| format!("EINVAL:{e}"))?;
         // `x,y,w,h` source crop (kitty places a sub-rectangle).
         if let (Some(cw), Some(ch)) = (cmd.num('w'), cmd.num('h')) {
             let (cx, cy) = (cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0));
@@ -387,7 +424,7 @@ impl KittyStore {
     /// One placement — `id`/`p=` replace any existing placement of the
     /// same pair; `c`/`r`/`z` size and layer it. `data` was validated
     /// at the transmit boundary.
-    fn push_image(&mut self, cmd: &KittyCmd, line: i64, col: usize, data: ImageData<Rgba8>) {
+    fn push_image(&mut self, cmd: &KittyCmd, line: i64, col: usize, data: KittyPixels) {
         let id = cmd.id();
         let placement = cmd.num('p').unwrap_or(0);
         self.images
@@ -397,7 +434,6 @@ impl KittyStore {
             px_w: data.width(),
             px_h: data.height(),
             data,
-            registered: OnceCell::new(),
             line,
             col,
             cols: cmd.num('c').unwrap_or(0),
@@ -424,7 +460,7 @@ pub(crate) fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
     );
     let mut reader = decoder.read_info().ok()?;
-    let out_size = reader.output_buffer_size();
+    let out_size = reader.output_buffer_size()?;
     if out_size == 0 {
         return None;
     }
@@ -456,7 +492,7 @@ pub(crate) fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 
 /// Slice an RGBA8 image to `(x, y, cw, ch)`; bounds-checked. Index
 /// arithmetic runs in usize so a huge source or crop cannot wrap.
-fn crop_rgba(src: &ImageData<Rgba8>, x: u32, y: u32, cw: u32, ch: u32) -> Option<ImageData<Rgba8>> {
+fn crop_rgba(src: &KittyPixels, x: u32, y: u32, cw: u32, ch: u32) -> Option<KittyPixels> {
     if cw == 0 || ch == 0 || x.checked_add(cw)? > src.width() || y.checked_add(ch)? > src.height() {
         return None;
     }
@@ -467,7 +503,7 @@ fn crop_rgba(src: &ImageData<Rgba8>, x: u32, y: u32, cw: u32, ch: u32) -> Option
         let s = (row * w + x) * 4;
         out.extend_from_slice(&src.data()[s..s + cw * 4]);
     }
-    ImageData::<Rgba8>::new(cw as u32, ch as u32, out).ok()
+    KittyPixels::new(cw as u32, ch as u32, out).ok()
 }
 
 /// `S=<size>` and `O=<offset>` bound the payload inside the `t=f`/`t=s`
@@ -615,10 +651,10 @@ mod tests {
     fn crop_slices_source() {
         // 2x2 RGBA, distinct channels per pixel; crop the right column.
         let px: Vec<u8> = (0u8..16).collect();
-        let img = ImageData::<Rgba8>::new(2, 2, px).unwrap();
+        let img = KittyPixels::new(2, 2, px).unwrap();
         let out = crop_rgba(&img, 1, 0, 1, 2).unwrap();
         assert_eq!((out.width(), out.height()), (1, 2));
-        assert_eq!(&out.data()[..], &[4, 5, 6, 7, 12, 13, 14, 15][..]);
+        assert_eq!(out.data(), &[4, 5, 6, 7, 12, 13, 14, 15]);
         assert!(crop_rgba(&img, 1, 0, 2, 2).is_none()); // out of bounds
         assert!(crop_rgba(&img, 0, 0, 0, 2).is_none()); // zero width
     }
