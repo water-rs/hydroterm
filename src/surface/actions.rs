@@ -58,6 +58,7 @@ impl SurfaceShared {
     #[cfg(target_os = "linux")]
     pub(super) fn primary_text(&self) -> Option<String> {
         self.primary
+            .borrow()
             .as_ref()
             .and_then(|p| pollster::block_on(p.text()).ok().flatten())
     }
