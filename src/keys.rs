@@ -1712,15 +1712,15 @@ mod tests {
         let bindings = platform_action_bindings();
         for binding in bindings.as_ref().iter().chain(shared_action_bindings()) {
             let shortcut = binding.shortcut();
-            let key = shortcut.key.to_key();
+            let key = shortcut.key().to_key();
             let mut mods = Modifiers::empty();
-            if shortcut.modifiers.control() {
+            if shortcut.modifiers().control() {
                 mods |= Modifiers::CONTROL;
             }
-            if shortcut.modifiers.option() {
+            if shortcut.modifiers().option() {
                 mods |= Modifiers::ALT;
             }
-            if shortcut.modifiers.shift() {
+            if shortcut.modifiers().shift() {
                 mods |= Modifiers::SHIFT;
             }
             let action =
