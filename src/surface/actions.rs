@@ -1,6 +1,6 @@
 use super::*;
 
-impl TermSurface {
+impl SurfaceShared {
     pub(super) fn write(&self, bytes: impl Into<std::borrow::Cow<'static, [u8]>>) {
         let bytes = bytes.into();
         if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
@@ -19,9 +19,16 @@ impl TermSurface {
     /// Multi-line pastes route through the paste-protection confirm
     /// overlay (Ghostty `clipboard-paste-protection`) unless the program
     /// armed bracketed paste — wrapped text can't execute mid-paste.
-    pub(super) fn paste_clipboard(&mut self) {
-        let Some(clip) = &self.clipboard else { return };
-        if let Ok(Some(text)) = pollster::block_on(clip.text()) {
+    pub(super) fn paste_clipboard(&self) {
+        // The read is a burst: the guard drops before any signal write
+        // (the paste-protection prompt binding or `paste_text`).
+        let text = {
+            let guard = self.clipboard.borrow();
+            guard
+                .as_ref()
+                .and_then(|clip| pollster::block_on(clip.text()).ok().flatten())
+        };
+        if let Some(text) = text {
             let bracketed = self
                 .session
                 .terminal
@@ -41,6 +48,7 @@ impl TermSurface {
     /// Current CLIPBOARD contents (empty when the backend is absent).
     pub(super) fn clipboard_text(&self) -> String {
         self.clipboard
+            .borrow()
             .as_ref()
             .and_then(|c| pollster::block_on(c.text()).ok().flatten())
             .unwrap_or_default()
@@ -50,13 +58,14 @@ impl TermSurface {
     #[cfg(target_os = "linux")]
     pub(super) fn primary_text(&self) -> Option<String> {
         self.primary
+            .borrow()
             .as_ref()
             .and_then(|p| pollster::block_on(p.text()).ok().flatten())
     }
 
     /// `clipboard-read = ask` answer: [Allow]/Enter replies with the
     /// clipboard, Escape replies empty and drops the request.
-    pub(super) fn clipboard_read_confirm(&mut self, accept: bool) {
+    pub(super) fn clipboard_read_confirm(&self, accept: bool) {
         let fmt = self.session.pending_clipboard_fmt.borrow_mut().take();
         self.session.pending_clipboard_read.set(false);
         if let Some(manager) = self.session.snackbar.borrow().as_ref() {
@@ -74,7 +83,7 @@ impl TermSurface {
     }
 
     /// Write `text` to the PTY as a (possibly bracketed) paste.
-    pub(super) fn paste_text(&mut self, text: &str, bracketed: bool) {
+    pub(super) fn paste_text(&self, text: &str, bracketed: bool) {
         // `toggle_readonly` — pastes are input too; the surface drops
         // them whole.
         if self.session.readonly.get() {
@@ -101,7 +110,7 @@ impl TermSurface {
 
     /// Paste-protection overlay answer: write the stashed text
     /// (Enter/[Paste]) or drop it (Escape/[Cancel]).
-    pub(super) fn paste_confirm(&mut self, accept: bool) {
+    pub(super) fn paste_confirm(&self, accept: bool) {
         let text = self.session.pending_paste.snapshot().map(|t| t.to_string());
         self.session.pending_paste.set(None);
         if let Some(manager) = self.session.snackbar.borrow().as_ref() {
@@ -147,11 +156,11 @@ impl TermSurface {
 
     /// The explicit Copy action writes CLIPBOARD only — PRIMARY
     /// continues to hold the last selection (kitty/xterm semantics).
-    pub(super) fn copy_selection(&mut self) {
+    pub(super) fn copy_selection(&self) {
         let text = self.session.terminal.term.lock().selection_to_string();
         if let Some(text) = text {
             let text = self.trimmed_copy(text);
-            if let Some(clip) = self.clipboard.as_mut()
+            if let Some(clip) = self.clipboard.borrow_mut().as_mut()
                 && let Err(e) = clip.set_text(&text)
             {
                 log::warn!(bytes = text.len(), error = %e, "clipboard write failed");
@@ -174,27 +183,27 @@ impl TermSurface {
     /// Selection-end copy: `copy-on-select` routes the just-made
     /// selection (Ghostty: `true`/default → selection clipboard only,
     /// `clipboard` → system + selection).
-    pub(super) fn copy_on_select(&mut self, mode: crate::config::CopyOnSelect) {
+    pub(super) fn copy_on_select(&self, mode: crate::config::CopyOnSelect) {
         use crate::config::CopyOnSelect as CoS;
         let text = self.session.terminal.term.lock().selection_to_string();
         if let Some(text) = text {
             let text = self.trimmed_copy(text);
             if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
                 #[cfg(target_os = "linux")]
-                let has_primary = self.primary.is_some();
+                let has_primary = self.primary.borrow().is_some();
                 #[cfg(not(target_os = "linux"))]
                 let has_primary = false;
                 log::debug!(
                     target: "hydroterm::input",
                     ?mode,
                     ?text,
-                    clip = self.clipboard.is_some(),
+                    clip = self.clipboard.borrow().is_some(),
                     primary = has_primary,
                     "copy selection"
                 );
             }
             if matches!(mode, CoS::Both)
-                && let Some(clip) = self.clipboard.as_mut()
+                && let Some(clip) = self.clipboard.borrow_mut().as_mut()
                 && let Err(e) = clip.set_text(&text)
             {
                 log::warn!(bytes = text.len(), error = %e, "clipboard write failed");
@@ -203,7 +212,7 @@ impl TermSurface {
             // anywhere pastes what was last selected.
             #[cfg(target_os = "linux")]
             if matches!(mode, CoS::Primary | CoS::Both)
-                && let Some(primary) = self.primary.as_mut()
+                && let Some(primary) = self.primary.borrow_mut().as_mut()
             {
                 let r = primary.set_text(&text);
                 if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
@@ -218,7 +227,7 @@ impl TermSurface {
     /// every session (Ghostty: an `all:` bind fires on all surfaces).
     /// Session-model actions apply to each session; anything else runs
     /// once through `do_action`.
-    pub(super) fn do_action_all(&mut self, action: TermAction) {
+    pub(super) fn do_action_all(&self, action: TermAction) {
         match action {
             TermAction::FontReset => {
                 let configured = self.app.config(|c| c.font_size);
@@ -286,7 +295,7 @@ impl TermSurface {
         }
     }
 
-    pub(super) fn do_action(&mut self, action: TermAction) {
+    pub(super) fn do_action(&self, action: TermAction) {
         match action {
             TermAction::Copy => self.copy_selection(),
             TermAction::Paste => self.paste_clipboard(),
@@ -437,7 +446,7 @@ impl TermSurface {
                     sel.update(cur, Side::Right);
                 }
                 drop(term);
-                self.keysel = Some((cur, cur));
+                self.keysel.set(Some((cur, cur)));
             }
             TermAction::ScrollToTop => {
                 self.session
@@ -533,7 +542,7 @@ impl TermSurface {
             }
             TermAction::ClearSelection => {
                 self.session.terminal.term.lock().selection = None;
-                self.keysel = None;
+                self.keysel.set(None);
             }
             TermAction::NavigateSearch(dir) => self.search_step(dir),
             TermAction::Quit => self.app.quit(),
@@ -704,11 +713,11 @@ impl TermSurface {
                 // dismissed overlay may own keyboard focus, so the
                 // field's focus binding is cleared and the pane
                 // re-grabbed — without it the next keys go orphaned.
-                let dismissed = if self.hints.is_some() {
-                    self.hints = None;
+                let dismissed = if self.hints.borrow().is_some() {
+                    *self.hints.borrow_mut() = None;
                     true
-                } else if self.keysel.is_some() {
-                    self.keysel = None;
+                } else if self.keysel.get().is_some() {
+                    self.keysel.set(None);
                     self.session.terminal.term.lock().selection = None;
                     true
                 } else if self.session.title_prompt_open.snapshot() {
@@ -718,8 +727,8 @@ impl TermSurface {
                 } else if self.session.pending_paste.snapshot().is_some() {
                     self.session.pending_paste.set(None);
                     true
-                } else if self.search.is_some() {
-                    self.search = None;
+                } else if self.search.borrow().is_some() {
+                    *self.search.borrow_mut() = None;
                     self.session.search_open.set(false);
                     self.session.search_field_focus.set(None);
                     true
@@ -735,7 +744,7 @@ impl TermSurface {
                 }
             }
             TermAction::OpenUrlUnderCursor => {
-                let (x, y) = self.pointer_at;
+                let (x, y) = self.pointer_at.get();
                 self.open_link_at(self.grid_point(x, y));
             }
             TermAction::ActivateKeyTable(name) => {
@@ -785,9 +794,9 @@ impl TermSurface {
             // the reference's abort semantics.
             TermAction::Crash => std::process::abort(),
             TermAction::CopyUrlToClipboard => {
-                let (x, y) = self.pointer_at;
+                let (x, y) = self.pointer_at.get();
                 if let Some(uri) = self.link_at(self.grid_point(x, y))
-                    && let Some(clip) = self.clipboard.as_mut()
+                    && let Some(clip) = self.clipboard.borrow_mut().as_mut()
                     && let Err(e) = clip.set_text(&uri)
                 {
                     log::warn!(bytes = uri.len(), error = %e, "clipboard write failed");
@@ -798,7 +807,7 @@ impl TermSurface {
             }
             TermAction::CopyTitleToClipboard => {
                 let title = self.session.title.snapshot();
-                if let Some(clip) = self.clipboard.as_mut()
+                if let Some(clip) = self.clipboard.borrow_mut().as_mut()
                     && let Err(e) = clip.set_text(title.as_ref())
                 {
                     log::warn!(bytes = title.len(), error = %e, "clipboard write failed");
@@ -807,7 +816,7 @@ impl TermSurface {
             TermAction::ToggleMouseVisibility => {
                 // Ghostty `toggle_mouse_visibility` — manual hide/show
                 // that survives pointer motion until toggled back.
-                self.pointer_hidden = !self.pointer_hidden;
+                self.pointer_hidden.set(!self.pointer_hidden.get());
                 self.sync_hover_cursor();
             }
             // Ghostty `adjust_selection:dir` — drive the keyboard
@@ -817,12 +826,12 @@ impl TermSurface {
                 use crate::keys::AdjustSel as D;
                 if dir == D::Escape {
                     self.session.terminal.term.lock().selection = None;
-                    self.keysel = None;
+                    self.keysel.set(None);
                     return;
                 }
-                if self.keysel.is_none() {
+                if self.keysel.get().is_none() {
                     let cur = self.session.terminal.term.lock().grid().cursor.point;
-                    self.keysel = Some((cur, cur));
+                    self.keysel.set(Some((cur, cur)));
                 }
                 let key = match dir {
                     D::Left => Key::Named(NamedKey::ArrowLeft),
@@ -842,7 +851,7 @@ impl TermSurface {
 
     /// Scroll so the OSC 133 prompt mark sits at the viewport top.
     /// `dir` -1 = previous prompt, +1 = next (one mark per call).
-    pub(super) fn jump_prompt(&mut self, dir: i32) {
+    pub(super) fn jump_prompt(&self, dir: i32) {
         let marks = self.session.terminal.prompt_marks.lock().unwrap();
         if marks.is_empty() {
             return;
@@ -875,7 +884,7 @@ impl TermSurface {
     /// `toggle_mark` — toggle a mark on the cursor's absolute row
     /// (`history_size + screen line`, the `prompt_marks` convention;
     /// Ghostty marks are invisible — no glyph is drawn).
-    pub(super) fn toggle_mark(&mut self) {
+    pub(super) fn toggle_mark(&self) {
         let term = self.session.terminal.term.lock();
         let abs = term.grid().history_size() as i64 + term.grid().cursor.point.line.0 as i64;
         drop(term);
@@ -890,7 +899,7 @@ impl TermSurface {
 
     /// `jump_to_mark:previous|next` — scroll so the nearest toggled mark
     /// sits at the viewport top (same math as `jump_prompt`).
-    pub(super) fn jump_mark(&mut self, dir: i32) {
+    pub(super) fn jump_mark(&self, dir: i32) {
         let marks = self.session.marks.lock().unwrap();
         let mut term = self.session.terminal.term.lock();
         let history = term.grid().history_size() as i64;
@@ -915,7 +924,7 @@ impl TermSurface {
     /// `cursor_key:<key>` — emit the sequence a physical keypress would
     /// send. Arrows and Home/End flip to SS3 under DECCKM application
     /// cursor mode; PageUp/PageDown are CSI `~` in both modes.
-    pub(super) fn send_cursor_key(&mut self, dir: crate::keys::CursorKeyDir) {
+    pub(super) fn send_cursor_key(&self, dir: crate::keys::CursorKeyDir) {
         use crate::keys::CursorKeyDir as D;
         let app = self
             .session
@@ -946,11 +955,11 @@ impl TermSurface {
     /// Drag-and-drop: paste the dropped item's path into this pane
     /// (Ghostty/kitty drop behaviour — `file://` URIs decoded, each path
     /// shell-quoted so it lands as one argument).
-    pub fn drop_text(&mut self, text: &str) {
+    pub fn drop_text(&self, text: &str) {
         self.paste_drop(&drop_payload(text));
     }
 
-    pub(super) fn paste_drop(&mut self, out: &str) {
+    pub(super) fn paste_drop(&self, out: &str) {
         if out.is_empty() {
             return;
         }
@@ -967,7 +976,7 @@ impl TermSurface {
     /// The text between the last command's OSC 133 `C` and `D` marks
     /// (`last_output`, reader-thread recorded). A still-running command
     /// has no `D` — the span runs to the live bottom.
-    pub(super) fn last_output_text(&mut self) -> Option<String> {
+    pub(super) fn last_output_text(&self) -> Option<String> {
         let span = *self.session.terminal.last_output.lock().unwrap();
         let (start_abs, end_abs) = span?;
         let mut term = self.session.terminal.term.lock();
@@ -991,9 +1000,11 @@ impl TermSurface {
     }
 
     /// Copy the last command's output to the clipboard.
-    pub(super) fn copy_last_output(&mut self) {
-        if let (Some(text), Some(clip)) = (self.last_output_text(), self.clipboard.as_mut())
-            && !text.is_empty()
+    pub(super) fn copy_last_output(&self) {
+        if let (Some(text), Some(clip)) = (
+            self.last_output_text(),
+            self.clipboard.borrow_mut().as_mut(),
+        ) && !text.is_empty()
             && let Err(e) = clip.set_text(&text)
         {
             tracing::warn!(bytes = text.len(), error = %e, "clipboard write failed");
@@ -1002,7 +1013,7 @@ impl TermSurface {
 
     /// `open_config` — open the live config file in `$VISUAL`/`$EDITOR`
     /// in a new tab (Ghostty action).
-    pub(super) fn open_config(&mut self) {
+    pub(super) fn open_config(&self) {
         let path = self.app.cfg.borrow().path.clone();
         let editor = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
@@ -1014,7 +1025,7 @@ impl TermSurface {
 
     /// Dump scrollback + screen to a temp file and open `$VISUAL`/`$EDITOR`
     /// on it in a fresh tab (kitty `scrollback_pager`/WezTerm parity).
-    pub(super) fn open_scrollback_editor(&mut self) {
+    pub(super) fn open_scrollback_editor(&self) {
         if let Some(text) = self.scrollback_text() {
             self.write_buffer_sink(text, "scrollback", FileSink::Open);
         }
@@ -1022,7 +1033,7 @@ impl TermSurface {
 
     /// `write_scrollback_file`/`open_scrollback_editor` region:
     /// scrollback + screen.
-    pub(super) fn scrollback_text(&mut self) -> Option<String> {
+    pub(super) fn scrollback_text(&self) -> Option<String> {
         let term = self.session.terminal.term.lock();
         let grid = term.grid();
         let history = grid.history_size() as i32;
@@ -1033,7 +1044,7 @@ impl TermSurface {
     }
 
     /// `write_screen_file` region — the visible viewport only.
-    pub(super) fn screen_text(&mut self) -> Option<String> {
+    pub(super) fn screen_text(&self) -> Option<String> {
         let term = self.session.terminal.term.lock();
         let grid = term.grid();
         Some(term.bounds_to_string(
@@ -1043,14 +1054,14 @@ impl TermSurface {
     }
 
     /// `write_selection_file` region — the current selection's text.
-    pub(super) fn selection_text_dump(&mut self) -> Option<String> {
+    pub(super) fn selection_text_dump(&self) -> Option<String> {
         self.session.terminal.term.lock().selection_to_string()
     }
 
     /// `write_*_file[:action]` — dump `text` to a temp file, then
     /// `open` it in the editor tab, `copy` the path to the clipboard,
     /// or `paste` the path at the cursor (Ghostty's action suffix).
-    pub(super) fn write_buffer_sink(&mut self, text: String, kind: &str, sink: FileSink) {
+    pub(super) fn write_buffer_sink(&self, text: String, kind: &str, sink: FileSink) {
         if text.trim().is_empty() {
             return;
         }
@@ -1073,7 +1084,7 @@ impl TermSurface {
                 self.app.new_tab_command(cmd);
             }
             FileSink::Copy => {
-                if let Some(clip) = self.clipboard.as_mut()
+                if let Some(clip) = self.clipboard.borrow_mut().as_mut()
                     && let Err(e) = clip.set_text(&path)
                 {
                     log::warn!(bytes = path.len(), error = %e, "clipboard write failed");
