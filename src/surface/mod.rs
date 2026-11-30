@@ -6,6 +6,28 @@
 //! The PTY parser runs on its own thread and posts wake-ups over a lock-free
 //! `async_channel` drained on the main thread, incrementing `frame_tick` to
 //! re-record the terminal scope without polling timers.
+//!
+//! # State ownership (water-rs/hydroterm#66)
+//!
+//! nami notifies watchers synchronously, so `frame_tick` written at the end
+//! of input handling re-runs the draw scope *inside the input call*. The
+//! pre-split layout kept the whole surface in one `Rc<RefCell<_>>` shared
+//! by the input and draw closures, and that reentrancy panicked on the
+//! still-live input borrow. `into_canvas` therefore splits the surface:
+//!
+//! - `DrawState` — fonts, the geometry write side, resize overlay, blink,
+//!   bell visuals — owned by the draw closure behind a cell only it ever
+//!   borrows; the draw pass never writes `frame_tick`, so the cell can
+//!   never be reentered while borrowed.
+//! - `InputState` — modifier/click/scroll bookkeeping — owned outright by
+//!   the input closure as `Cell` fields, so no borrow of any kind is live
+//!   when `bump_frame` runs.
+//! - `SurfaceShared` — the handles plus the narrow interaction cells both
+//!   sides touch (search, hints, preedit, hover, clipboard). Copiable bits
+//!   ride plain `Cell`s; the `RefCell`s are read or written in short
+//!   bursts that never span a signal write.
+//! - `Geometry` — a `Cell`-copied snapshot of the draw side's grid
+//!   metrics, the only geometry input and the IME-caret closure read.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -64,7 +86,9 @@ pub(crate) use bell::dump_grid_ansi;
 use bell::*;
 use search::*;
 
-/// One terminal surface — scene content + input owner for a session.
+/// One terminal surface — the construction-time bundle of everything a
+/// session's canvas needs. `into_canvas` splits it into the draw, input,
+/// shared and wake pieces the canvas closures own (see the module docs).
 pub struct TermSurface {
     pub(super) session: Rc<Session>,
     pub(super) app: AppState,
@@ -204,6 +228,223 @@ pub(super) type BgImageCache = (
     Option<(ImageSource, u32, u32, Box<dyn std::any::Any>)>,
 );
 
+/// Grid/font geometry snapshot shared with the input and IME-caret
+/// closures. Written once per frame by the draw side (`sync_size`) and
+/// copied out with one `Cell` read wherever input-time coordinate math
+/// needs it — a `Cell` copy carries no borrow, so these reads can never
+/// form a critical section.
+#[derive(Clone, Copy)]
+pub(in crate::surface) struct Geometry {
+    pub(in crate::surface) cols: u16,
+    pub(in crate::surface) lines: u16,
+    pub(in crate::surface) pad_x: f32,
+    pub(in crate::surface) pad_y: f32,
+    pub(in crate::surface) metrics: crate::fonts::CellMetrics,
+}
+
+/// Everything the canvas closures share, cloned into each of them: cheap
+/// handles (`session`, `app`, the palette cell, the `frame_tick` channel)
+/// plus the narrow interaction cells input writes and draw reads.
+///
+/// # Borrow discipline (hydroterm#66)
+///
+/// The input closure and the draw closure never borrow the same cell.
+/// State only one of them uses lives in `InputState`/`DrawState`; what
+/// they share lives here behind narrow cells whose borrows are short
+/// bursts: a burst never spans a signal write (`frame_tick` or any
+/// `Binding::set`), so a synchronous reentrant frame — nami notifies
+/// watchers synchronously — can never find a conflicting borrow live.
+/// Copyable bits ride plain `Cell`s, which have no borrows at all.
+#[derive(Clone)]
+pub(in crate::surface) struct SurfaceShared {
+    pub(in crate::surface) session: Rc<Session>,
+    pub(in crate::surface) app: AppState,
+    pub(in crate::surface) palette: Rc<RefCell<Palette>>,
+    pub(in crate::surface) frame_tick: Binding<u64>,
+    pub(in crate::surface) content_gen: Rc<Cell<u64>>,
+    pub(in crate::surface) geometry: Rc<Cell<Geometry>>,
+    /// Written by the input closure (`on_focus`), read by the draw pass
+    /// for cursor visuals.
+    pub(in crate::surface) focused: Rc<Cell<bool>>,
+    /// IME composition in progress — input writes, draw copies once per
+    /// frame.
+    pub(in crate::surface) preedit: Rc<RefCell<Option<(String, usize)>>>,
+    /// Ctrl-hovered link segments — input writes, draw copies once per
+    /// frame for the underline.
+    pub(in crate::surface) hover_link: Rc<RefCell<Vec<(usize, usize, usize)>>>,
+    pub(in crate::surface) search: Rc<RefCell<Option<Search>>>,
+    pub(in crate::surface) hints: Rc<RefCell<Option<HintState>>>,
+    /// Keyboard selection mode state — input and the action layer.
+    pub(in crate::surface) keysel: Rc<Cell<Option<(Point, Point)>>>,
+    pub(in crate::surface) clipboard: Rc<RefCell<Option<waterkit_clipboard::Clipboard>>>,
+    #[cfg(target_os = "linux")]
+    pub(in crate::surface) primary: Rc<RefCell<Option<waterkit_clipboard::PrimarySelection>>>,
+    pub(in crate::surface) pointer_at: Rc<Cell<(f64, f64)>>,
+    pub(in crate::surface) pointer_hidden: Rc<Cell<bool>>,
+    pub(in crate::surface) typing_hidden: Rc<Cell<bool>>,
+    /// `bell-features` `border` ring — set in the event drain, cleared on
+    /// focus/input, read by the draw pass.
+    pub(in crate::surface) bell_border: Rc<Cell<bool>>,
+    /// `HYDROTERM_INPUT_STATS` counters — input increments, draw reads
+    /// and resets once per frame.
+    pub(in crate::surface) stat_events: Rc<Cell<u64>>,
+    pub(in crate::surface) stat_keys: Rc<Cell<u64>>,
+    pub(in crate::surface) last_key_at: Rc<Cell<Option<Instant>>>,
+    pub(in crate::surface) input_stats: bool,
+    pub(in crate::surface) hover_cursor: Binding<CursorStyle>,
+    pub(in crate::surface) a11y_value: Binding<Option<Str>>,
+}
+
+/// Input-exclusive state: owned outright by the `.on_input` closure
+/// (an `Rc` clone each for the other closures exists only so teardown
+/// ordering matches the single-cell layout this replaced — they never
+/// read or write it). Every field is interior-mutable so the handlers
+/// take `&self`: there is no borrow of any kind to hold across a signal
+/// write.
+pub(in crate::surface) struct InputState {
+    pub(in crate::surface) sh: SurfaceShared,
+    /// Physical modifier `Code`s currently held — cleared on focus loss.
+    pub(in crate::surface) held_mod_codes: RefCell<std::collections::HashSet<Code>>,
+    pub(in crate::surface) modifiers: Cell<Modifiers>,
+    /// Protocol button currently held (drag reporting).
+    pub(in crate::surface) held_button: Cell<Option<u8>>,
+    pub(in crate::surface) selecting: Cell<bool>,
+    /// (instant, row, col, count) of the last press for multi-click.
+    pub(in crate::surface) last_click: Cell<Option<(Instant, usize, usize, u8)>>,
+    pub(in crate::surface) scroll_accum_px: Cell<f64>,
+    /// Set inside `on_key` when the press was claimed by an action —
+    /// suppresses the paired `TextInput`.
+    pub(in crate::surface) suppress_key_text: Cell<bool>,
+    /// Click anchor in surface-local coords — written for parity with the
+    /// pre-split layout; the live shader uniform path is `Session::note_shader_mouse_button`.
+    pub(in crate::surface) shader_click: Cell<(f32, f32, bool)>,
+}
+
+impl std::ops::Deref for InputState {
+    type Target = SurfaceShared;
+    fn deref(&self) -> &SurfaceShared {
+        &self.sh
+    }
+}
+
+/// Draw-exclusive state: the shaping stack, geometry write side, resize
+/// overlay, blink, bell visuals and the a11y sync. Owned by the draw
+/// closure behind a `RefCell` nothing else ever borrows — the input
+/// closure has no reference it can borrow, and the draw closure never
+/// writes `frame_tick` itself, so the cell can never be reentered while
+/// borrowed. (`Rc` clones in the sibling closures are lifetime ballast
+/// matching the old single-cell teardown order; they are never borrowed.)
+pub(in crate::surface) struct DrawState {
+    pub(in crate::surface) sh: SurfaceShared,
+    pub(in crate::surface) fonts: TermFonts,
+    pub(in crate::surface) font_size_pt: f32,
+    pub(in crate::surface) family_pref: String,
+    pub(in crate::surface) style_prefs: (Option<String>, Option<String>, Option<String>),
+    pub(in crate::surface) font_style_pref: Option<String>,
+    pub(in crate::surface) variant_style_prefs: (Option<String>, Option<String>, Option<String>),
+    pub(in crate::surface) variation_prefs: [Option<String>; 4],
+    pub(in crate::surface) codepoint_map_pref: Vec<(u32, u32, String)>,
+    // geometry write side — mirrored into `sh.geometry` each frame
+    pub(in crate::surface) cols: u16,
+    pub(in crate::surface) lines: u16,
+    pub(in crate::surface) pad_x: f32,
+    pub(in crate::surface) pad_y: f32,
+    pub(in crate::surface) resize_at: Option<Instant>,
+    pub(in crate::surface) resize_count: u32,
+    pub(in crate::surface) bell_at: Option<Instant>,
+    pub(in crate::surface) bell_ring_at: Option<Instant>,
+    pub(in crate::surface) bell_audio_ring_at: Option<Instant>,
+    pub(in crate::surface) bell_audio_warn_at: Option<Instant>,
+    pub(in crate::surface) blink_epoch: Instant,
+    pub(in crate::surface) last_cursor_uniform: Option<(UiRect, Rgb)>,
+    /// `content_gen` seen by the last `build()`.
+    pub(in crate::surface) last_output_gen: u64,
+    pub(in crate::surface) bg_img: Rc<RefCell<BgImageCache>>,
+}
+
+impl std::ops::Deref for DrawState {
+    type Target = SurfaceShared;
+    fn deref(&self) -> &SurfaceShared {
+        &self.sh
+    }
+}
+
+/// The cross-thread wake pipe machinery and its teardown. Owned by the
+/// mount closure (which borrows it once, to install) plus lifetime
+/// ballast in the draw closure; the `Drop` reproduces the teardown the
+/// single-cell surface ran when its last reference went away.
+pub(in crate::surface) struct WakeState {
+    pub(in crate::surface) wake_tx: Option<async_channel::Sender<()>>,
+    /// Dead-man switch for the spawned future — cleared on teardown.
+    pub(in crate::surface) wake_alive: Rc<Cell<bool>>,
+    /// Epoch returned by `set_wake`; passed to `clear_wake` so dropping a
+    /// stale surface after its replacement installed a wake can't erase
+    /// the live callback.
+    pub(in crate::surface) wake_epoch: Cell<u64>,
+    /// The parked drain future; cancelled on teardown.
+    pub(in crate::surface) wake_task: Option<Box<dyn std::any::Any>>,
+    /// Kept for the teardown's `clear_wake`.
+    pub(in crate::surface) terminal: std::sync::Arc<crate::terminal::Terminal>,
+}
+
+impl WakeState {
+    pub(in crate::surface) fn ensure_wake_installed(&mut self, sh: &SurfaceShared) {
+        if self.wake_task.is_some() {
+            return;
+        }
+        self.install_wake(sh);
+    }
+
+    pub(in crate::surface) fn install_wake(&mut self, sh: &SurfaceShared) {
+        let (tx, rx) = async_channel::unbounded::<()>();
+        let epoch = self.terminal.proxy.set_wake({
+            let tx = tx.clone();
+            move || {
+                let _ = tx.try_send(());
+            }
+        });
+        self.wake_epoch.set(epoch);
+        self.wake_alive.set(true);
+        let _ = tx.try_send(());
+        let alive = Rc::clone(&self.wake_alive);
+        let content_gen = Rc::clone(&sh.content_gen);
+        let app = sh.app.clone();
+        let session_id = sh.session.id;
+        let tick = sh.frame_tick.clone();
+        let sniff = std::env::var_os("HYDRO_SNIFF").is_some();
+        self.wake_task = Some(Box::new(spawn_local(async move {
+            while rx.recv().await.is_ok() {
+                if !alive.get() {
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                content_gen.set(content_gen.get() + 1);
+                if sniff {
+                    log::debug!(
+                        target: "hydroterm::sniff",
+                        session = session_id,
+                        generation = content_gen.get(),
+                        "wake drain"
+                    );
+                }
+                app.note_activity(session_id);
+                tick.set(tick.snapshot().wrapping_add(1));
+            }
+        })));
+        self.wake_tx = Some(tx);
+    }
+}
+
+impl Drop for WakeState {
+    fn drop(&mut self) {
+        self.wake_alive.set(false);
+        if let Some(tx) = &self.wake_tx {
+            let _ = tx.try_send(());
+        }
+        self.terminal.proxy.clear_wake(self.wake_epoch.get());
+    }
+}
+
 impl TermSurface {
     /// Scene content for one session — the host's shared font collection is
     /// resolved once here, per pane.
@@ -312,10 +553,163 @@ impl TermSurface {
         }
     }
 
+    /// Build the public [`Canvas`] view (with `.on_input`, `.on_ime_caret`,
+    /// `.offered_label`, and `.offered_value`) together with its reactive
+    /// pointer-cursor binding and mount-time wake installer.
+    ///
+    /// The surface is split here, once, into the pieces the four canvas
+    /// closures own: the draw closure owns `DrawState` behind a cell only
+    /// it ever borrows, the input closure owns `InputState` outright
+    /// (cell-free handlers), the IME caret query reads only the `Cell`
+    /// geometry snapshot, and everything they share lives in
+    /// `SurfaceShared`'s narrow burst-borrowed cells. Because the two
+    /// closures never borrow the same cell and no borrow ever spans a
+    /// signal write, the synchronous reentrancy that crashed the
+    /// single-cell layout (input → `frame_tick` → nami → reentrant draw)
+    /// is impossible by construction.
+    pub fn into_canvas(self) -> (Canvas, Binding<CursorStyle>, impl Fn() + Clone + 'static) {
+        let sh = SurfaceShared {
+            session: self.session,
+            app: self.app,
+            palette: self.palette,
+            frame_tick: self.frame_tick,
+            content_gen: self.content_gen,
+            geometry: Rc::new(Cell::new(Geometry {
+                cols: self.cols,
+                lines: self.lines,
+                pad_x: self.pad_x,
+                pad_y: self.pad_y,
+                metrics: self.fonts.metrics,
+            })),
+            focused: Rc::new(Cell::new(self.focused)),
+            preedit: Rc::new(RefCell::new(self.preedit)),
+            hover_link: Rc::new(RefCell::new(self.hover_link)),
+            search: Rc::new(RefCell::new(self.search)),
+            hints: Rc::new(RefCell::new(self.hints)),
+            keysel: Rc::new(Cell::new(self.keysel)),
+            clipboard: Rc::new(RefCell::new(self.clipboard)),
+            #[cfg(target_os = "linux")]
+            primary: Rc::new(RefCell::new(self.primary)),
+            pointer_at: Rc::new(Cell::new(self.pointer_at)),
+            pointer_hidden: Rc::new(Cell::new(self.pointer_hidden)),
+            typing_hidden: Rc::new(Cell::new(self.typing_hidden)),
+            bell_border: Rc::new(Cell::new(self.bell_border)),
+            stat_events: Rc::new(Cell::new(self.stat_events)),
+            stat_keys: Rc::new(Cell::new(self.stat_keys)),
+            last_key_at: Rc::new(Cell::new(self.last_key_at)),
+            input_stats: self.input_stats,
+            hover_cursor: self.hover_cursor,
+            a11y_value: self.a11y_value,
+        };
+        let input_state = Rc::new(InputState {
+            sh: sh.clone(),
+            held_mod_codes: RefCell::new(self.held_mod_codes),
+            modifiers: Cell::new(self.modifiers),
+            held_button: Cell::new(self.held_button),
+            selecting: Cell::new(self.selecting),
+            last_click: Cell::new(self.last_click),
+            scroll_accum_px: Cell::new(self.scroll_accum_px),
+            suppress_key_text: Cell::new(self.suppress_key_text),
+            shader_click: Cell::new(self.shader_click),
+        });
+        let draw_state = Rc::new(RefCell::new(DrawState {
+            sh: sh.clone(),
+            fonts: self.fonts,
+            font_size_pt: self.font_size_pt,
+            family_pref: self.family_pref,
+            style_prefs: self.style_prefs,
+            font_style_pref: self.font_style_pref,
+            variant_style_prefs: self.variant_style_prefs,
+            variation_prefs: self.variation_prefs,
+            codepoint_map_pref: self.codepoint_map_pref,
+            cols: self.cols,
+            lines: self.lines,
+            pad_x: self.pad_x,
+            pad_y: self.pad_y,
+            resize_at: self.resize_at,
+            resize_count: self.resize_count,
+            bell_at: self.bell_at,
+            bell_ring_at: self.bell_ring_at,
+            bell_audio_ring_at: self.bell_audio_ring_at,
+            bell_audio_warn_at: self.bell_audio_warn_at,
+            blink_epoch: self.blink_epoch,
+            last_cursor_uniform: self.last_cursor_uniform,
+            last_output_gen: self.last_output_gen.get(),
+            bg_img: self.bg_img,
+        }));
+        let wake = Rc::new(RefCell::new(WakeState {
+            wake_tx: self.wake_tx,
+            wake_alive: self.wake_alive,
+            wake_epoch: self.wake_epoch,
+            wake_task: self.wake_task,
+            terminal: std::sync::Arc::clone(&sh.session.terminal),
+        }));
+        let hover_cursor = sh.hover_cursor.clone();
+        let frame_tick = sh.frame_tick.clone();
+        let a11y_value = sh.a11y_value.clone();
+        let install_on_mount = {
+            let wake = Rc::clone(&wake);
+            let sh = sh.clone();
+            // Lifetime ballast: the sibling closures hold clones of both
+            // state owners so teardown order matches the single-cell
+            // layout this replaced. They never borrow either one.
+            let ballast = (Rc::clone(&input_state), Rc::clone(&draw_state));
+            move || {
+                let _keep = &ballast;
+                wake.borrow_mut().ensure_wake_installed(&sh);
+            }
+        };
+        let caret_sh = sh.clone();
+        let canvas = Canvas::new({
+            let wake = Rc::clone(&wake);
+            let draw_state = Rc::clone(&draw_state);
+            move |cx| {
+                let size = cx.size();
+                let clock = cx.time();
+                let tick_for_clock = frame_tick.clone();
+                let draw_cell = Rc::clone(&draw_state);
+                let wake = Rc::clone(&wake);
+                cx.scope(size.zip(&frame_tick), move |inner_cx, &(box_size, _)| {
+                    if box_size.width <= 0.0 || box_size.height <= 0.0 {
+                        return;
+                    }
+                    let animate = {
+                        let mut draw = draw_cell.borrow_mut();
+                        draw.render_canvas(inner_cx, box_size.width, box_size.height)
+                    };
+                    if animate {
+                        let tick = tick_for_clock.clone();
+                        let guard = clock.watch(move |_| {
+                            tick.set(tick.snapshot().wrapping_add(1));
+                        });
+                        inner_cx.keep(guard);
+                    }
+                    // Keep the wake pipe alive exactly as long as the
+                    // recording is.
+                    let _keep = &wake;
+                });
+            }
+        })
+        .offered_label(Some(Str::from_static("Terminal")))
+        .offered_value(a11y_value)
+        .on_input({
+            let input = Rc::clone(&input_state);
+            let ballast = Rc::clone(&draw_state);
+            move |event| {
+                let _keep = &ballast;
+                input.handle_input(event);
+            }
+        })
+        .on_ime_caret(move || caret_sh.ime_caret_rect());
+        (canvas, hover_cursor, install_on_mount)
+    }
+}
+
+impl SurfaceShared {
     pub(super) fn effective_cursor(&self) -> CursorStyle {
-        if self.pointer_hidden || self.typing_hidden {
+        if self.pointer_hidden.get() || self.typing_hidden.get() {
             CursorStyle::Hidden
-        } else if !self.hover_link.is_empty() {
+        } else if !self.hover_link.borrow().is_empty() {
             CursorStyle::PointingHand
         } else {
             CursorStyle::IBeam
@@ -334,6 +728,54 @@ impl TermSurface {
         self.frame_tick.set(next);
     }
 
+    /// Surface-local logical position → (col, row) in viewport coords.
+    pub(super) fn viewport_cell(&self, x: f64, y: f64) -> (usize, usize) {
+        let geo = self.geometry.get();
+        let m = geo.metrics;
+        let (pad_x, pad_y) = (geo.pad_x as f64, geo.pad_y as f64);
+        let (cw, ch) = (m.cell_w as f64, m.cell_h as f64);
+        let col = ((x - pad_x) / cw).clamp(0.0, geo.cols.saturating_sub(1) as f64) as usize;
+        let row = ((y - pad_y) / ch).clamp(0.0, geo.lines.saturating_sub(1) as f64) as usize;
+        (col, row)
+    }
+
+    /// Surface-local logical position → grid `Point` (scrollback-aware).
+    pub(super) fn grid_point(&self, x: f64, y: f64) -> Point {
+        let (col, row) = self.viewport_cell(x, y);
+        let offset = self.session.terminal.term.lock().grid().display_offset();
+        viewport_to_point(offset, Point::new(row, Column(col)))
+    }
+
+    /// Which side of a cell the pointer is on (for selection anchors).
+    pub(super) fn cell_side(&self, x: f64) -> Side {
+        let geo = self.geometry.get();
+        let m = geo.metrics;
+        let pad = geo.pad_x as f64;
+        let cw = m.cell_w as f64;
+        let within = (x - pad).rem_euclid(cw);
+        if within < cw * 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        }
+    }
+
+    /// User attention on this pane clears a 🔔 notification badge.
+    pub(super) fn clear_notify_badge(&self) {
+        // Bell `border`/`title`/`attention` alerts all persist until the
+        // pane is re-focused or receives input (Ghostty).
+        self.bell_border.set(false);
+        let mut badge = self.session.notify_badge.lock().unwrap();
+        if *badge {
+            *badge = false;
+            self.app.tab_badge(self.session.id, false);
+            drop(badge);
+            self.app.bell_title(self.session.id);
+        }
+    }
+}
+
+impl DrawState {
     /// `background-image` resolved for this frame: decodes once per config path
     /// into a semantic `ImageSource` (cached across frames and engine rebuilds),
     /// observes `ImageSource::status()` so oversized images log a config error
@@ -416,36 +858,6 @@ impl TermSurface {
         })
     }
 
-    /// Surface-local logical position → (col, row) in viewport coords.
-    pub(super) fn viewport_cell(&self, x: f64, y: f64) -> (usize, usize) {
-        let m = self.fonts.metrics;
-        let (pad_x, pad_y) = (self.pad_x as f64, self.pad_y as f64);
-        let (cw, ch) = (m.cell_w as f64, m.cell_h as f64);
-        let col = ((x - pad_x) / cw).clamp(0.0, self.cols.saturating_sub(1) as f64) as usize;
-        let row = ((y - pad_y) / ch).clamp(0.0, self.lines.saturating_sub(1) as f64) as usize;
-        (col, row)
-    }
-
-    /// Surface-local logical position → grid `Point` (scrollback-aware).
-    pub(super) fn grid_point(&self, x: f64, y: f64) -> Point {
-        let (col, row) = self.viewport_cell(x, y);
-        let offset = self.session.terminal.term.lock().grid().display_offset();
-        viewport_to_point(offset, Point::new(row, Column(col)))
-    }
-
-    /// Which side of a cell the pointer is on (for selection anchors).
-    pub(super) fn cell_side(&self, x: f64) -> Side {
-        let m = self.fonts.metrics;
-        let pad = self.pad_x as f64;
-        let cw = m.cell_w as f64;
-        let within = (x - pad).rem_euclid(cw);
-        if within < cw * 0.5 {
-            Side::Left
-        } else {
-            Side::Right
-        }
-    }
-
     /// Drain events pushed by the parser thread since last frame.
     pub(super) fn drain_events(&mut self) {
         // Palette-queued actions share the key-chord dispatch path.
@@ -485,7 +897,7 @@ impl TermSurface {
                         .config(|c| (c.osc52_write, c.clipboard_write_limit));
                     if allowed
                         && text.len() <= limit
-                        && let Some(clip) = self.clipboard.as_mut()
+                        && let Some(clip) = self.clipboard.borrow_mut().as_mut()
                         && let Err(e) = clip.set_text(&text)
                     {
                         log::warn!(bytes = text.len(), error = %e, "clipboard write failed");
@@ -580,7 +992,7 @@ impl TermSurface {
                     // `bell-features` `border` — a ring around the pane
                     // until it's re-focused or receives input (Ghostty).
                     if self.app.config(|c| c.bell_border) {
-                        self.bell_border = true;
+                        self.bell_border.set(true);
                     }
                     // `bell-features` `title` — prepend 🔔 to the
                     // WINDOW title only; the tab chip's mark is the
@@ -693,7 +1105,7 @@ impl TermSurface {
                                     self.app.attention.set(Some(UserAttention::Informational));
                                 }
                                 if self.app.config(|c| c.bell_border) {
-                                    self.bell_border = true;
+                                    self.bell_border.set(true);
                                 }
                                 if self.app.config(|c| c.bell_title) {
                                     self.app.set_session_title(
@@ -725,7 +1137,7 @@ impl TermSurface {
                             self.app.attention.set(Some(UserAttention::Informational));
                         }
                         if self.app.config(|c| c.bell_border) {
-                            self.bell_border = true;
+                            self.bell_border.set(true);
                         }
                         if self.app.config(|c| c.bell_title) {
                             let text = if title.is_empty() {
@@ -907,59 +1319,18 @@ impl TermSurface {
                 }
             }
         }
+        self.geometry.set(Geometry {
+            cols: self.cols,
+            lines: self.lines,
+            pad_x: self.pad_x,
+            pad_y: self.pad_y,
+            metrics: self.fonts.metrics,
+        });
     }
 
     /// Cursor blink phase for `Instant::now()`.
     pub(super) fn blink_on(&self) -> bool {
         (self.blink_epoch.elapsed().as_millis() / BLINK_HALF.as_millis()).is_multiple_of(2)
-    }
-
-    // -- input handlers ------------------------------------------------------
-
-    pub(super) fn on_focus(&mut self, gained: bool) {
-        self.focused = gained;
-        self.session.set_shader_focused(gained);
-        // Last-focused pane ⇒ its window is the menu-bar's dispatch
-        // target (frontmost approximation: focus moves with clicks and
-        // window activation).
-        #[cfg(target_os = "macos")]
-        if gained {
-            self.app.mark_frontmost();
-        }
-        if !gained {
-            self.held_mod_codes.clear();
-        }
-        if gained {
-            self.app.focus_pane(self.session.id);
-        } else if self.app.is_quick_app() && self.app.config(|c| c.quick_terminal_autohide) {
-            // `quick-terminal-autohide`: the drop-down's surface losing
-            // window focus closes the window (Ghostty). This runs at
-            // Focus(false), so the closed state takes effect only when
-            // focus actually leaves — not while the window is fading out.
-            self.app.close_quick();
-        }
-        let mode = *self.session.terminal.term.lock().mode();
-        if mode.contains(TermMode::FOCUS_IN_OUT) {
-            self.write(if gained {
-                b"\x1b[I".to_vec()
-            } else {
-                b"\x1b[O".to_vec()
-            });
-        }
-    }
-
-    /// User attention on this pane clears a 🔔 notification badge.
-    pub(super) fn clear_notify_badge(&mut self) {
-        // Bell `border`/`title`/`attention` alerts all persist until the
-        // pane is re-focused or receives input (Ghostty).
-        self.bell_border = false;
-        let mut badge = self.session.notify_badge.lock().unwrap();
-        if *badge {
-            *badge = false;
-            self.app.tab_badge(self.session.id, false);
-            drop(badge);
-            self.app.bell_title(self.session.id);
-        }
     }
 
     /// Returns true when the key changed scene or UI state and needs a
@@ -1028,10 +1399,10 @@ impl TermSurface {
         // scrolled snaps the viewport to the live edge before the
         // frame's grid read (Ghostty; the reference documents the
         // `output` item but has not wired it).
-        let output_gen = self.content_gen.get();
-        if output_gen != self.last_output_gen.get() {
-            self.last_output_gen.set(output_gen);
-            if self.app.config(|c| c.scroll_bottom_output) {
+        let output_gen = self.sh.content_gen.get();
+        if output_gen != self.last_output_gen {
+            self.last_output_gen = output_gen;
+            if self.sh.app.config(|c| c.scroll_bottom_output) {
                 self.snap_viewport_to_bottom();
             }
         }
@@ -1041,23 +1412,23 @@ impl TermSurface {
             // matches. The surface's mouse-reporting flag follows the
             // same grid state so the context menu yields to DECSET
             // 1000/1002/1006 programs.
-            let term = self.session.terminal.term.lock();
+            let term = self.sh.session.terminal.term.lock();
             let grid = term.grid();
             let stamp = (
                 grid.columns(),
                 grid.history_size(),
                 grid.screen_lines(),
-                self.content_gen.get(),
+                self.sh.content_gen.get(),
             );
             // `toggle_mouse_reporting`: while suppressed, the context
             // menu and local pointer behavior come back (the program
             // still holds its modes; we simply stop forwarding).
             let reporting = term.mode().intersects(TermMode::MOUSE_MODE)
-                && !self.session.mouse_reporting_off.get();
+                && !self.sh.session.mouse_reporting_off.get();
             // `inspector`: re-report the cursor cell's attributes on
             // every rendered frame — the chip follows edits and cursor
             // moves with no separate refresh path.
-            if self.session.inspector_open.snapshot() {
+            if self.sh.session.inspector_open.snapshot() {
                 let cell = &grid[grid.cursor.point];
                 let color = |c: &AnsiColor| match c {
                     AnsiColor::Spec(rgb) => {
@@ -1083,7 +1454,7 @@ impl TermSurface {
                     .hyperlink()
                     .map(|h| h.uri().to_string())
                     .unwrap_or_else(|| "none".into());
-                self.session.inspector_label.set_from(format!(
+                self.sh.session.inspector_label.set_from(format!(
                     "U+{:04X} '{}'  fg {}  bg {}  flags {flags}  link {link}",
                     cell.c as u32,
                     cell.c,
@@ -1092,18 +1463,24 @@ impl TermSurface {
                 ));
             }
             drop(term);
-            if self.session.mouse_reporting.snapshot() != reporting {
-                self.session.mouse_reporting.set(reporting);
+            if self.sh.session.mouse_reporting.snapshot() != reporting {
+                self.sh.session.mouse_reporting.set(reporting);
             }
-            if self.search.as_ref().is_some_and(|s| s.stamp != stamp) {
+            if self
+                .sh
+                .search
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.stamp != stamp)
+            {
                 self.run_search(false);
             }
         }
-        let matches_view: Vec<(usize, usize, usize)> = self
-            .search
+        let search_guard = self.sh.search.borrow();
+        let matches_view: Vec<(usize, usize, usize)> = search_guard
             .as_ref()
             .map(|s| {
-                let offset = self.session.terminal.term.lock().grid().display_offset() as i32;
+                let offset = self.sh.session.terminal.term.lock().grid().display_offset() as i32;
                 s.matches
                     .iter()
                     .flatten()
@@ -1112,45 +1489,43 @@ impl TermSurface {
                     .collect()
             })
             .unwrap_or_default();
-        let active: Vec<(usize, usize, usize)> = self
-            .search
+        let active: Vec<(usize, usize, usize)> = search_guard
             .as_ref()
             .and_then(|s| s.matches.get(s.active))
             .map(|segs| {
-                let offset = self.session.terminal.term.lock().grid().display_offset() as i32;
+                let offset = self.sh.session.terminal.term.lock().grid().display_offset() as i32;
                 segs.iter()
                     .map(|&(c0, c1, line)| (c0, c1, (line + offset) as usize))
                     .filter(|&(_, _, r)| r < self.lines as usize)
                     .collect()
             })
             .unwrap_or_default();
-        let preedit = self.preedit.clone();
+        drop(search_guard);
+        let preedit = self.sh.preedit.borrow().clone();
 
-        let term = self.session.terminal.term.lock();
+        let term = self.sh.session.terminal.term.lock();
         let grid = term.grid();
         let scroll = ScrollInfo {
             display_offset: grid.display_offset(),
             history_size: grid.history_size(),
             screen_lines: grid.screen_lines(),
         };
-        let palette = self.palette.borrow();
+        let palette = self.sh.palette.borrow();
         let bell_alpha = bell_flash_alpha(self.bell_at, Instant::now());
 
-        let hint_spans: Vec<HintSpan> = self
-            .hints
-            .as_ref()
-            .map(|h| h.spans.clone())
-            .unwrap_or_default();
-        let hint_digits = self
-            .hints
-            .as_ref()
-            .map(|h| h.digits.clone())
-            .unwrap_or_default();
+        let (hint_spans, hint_digits): (Vec<HintSpan>, String) = {
+            let hints = self.sh.hints.borrow();
+            hints.as_ref().map_or_else(
+                || (Vec::new(), String::new()),
+                |h| (h.spans.clone(), h.digits.clone()),
+            )
+        };
         let blink_on = self.blink_on();
-        let focused = self.focused;
-        let cursor_invert_fg_bg = self.app.config(|c| c.cursor_invert_fg_bg);
-        let bg_opacity = self.app.background_opacity.snapshot();
+        let focused = self.sh.focused.get();
+        let cursor_invert_fg_bg = self.sh.app.config(|c| c.cursor_invert_fg_bg);
+        let bg_opacity = self.sh.app.background_opacity.snapshot();
         let bg_image = self.bg_image_draw(width, height);
+        let hover_link = self.sh.hover_link.borrow().clone();
         let mut ctx = DrawContext {
             palette: &palette,
             fonts: &mut self.fonts,
@@ -1159,72 +1534,75 @@ impl TermSurface {
             blink_on,
             focused,
             cursor_invert_fg_bg,
-            cursor_color: self.app.config(|c| c.cursor_color),
-            cursor_text: self.app.config(|c| c.cursor_text),
-            cursor_opacity: self.app.config(|c| c.cursor_opacity),
+            cursor_color: self.sh.app.config(|c| c.cursor_color),
+            cursor_text: self.sh.app.config(|c| c.cursor_text),
+            cursor_opacity: self.sh.app.config(|c| c.cursor_opacity),
             preedit,
             scroll,
             search_matches: &matches_view,
             search_active: &active,
-            search_colors: self.app.config(|c| crate::scene::SearchColors {
+            search_colors: self.sh.app.config(|c| crate::scene::SearchColors {
                 foreground: c.search_foreground,
                 background: c.search_background,
                 selected_foreground: c.search_selected_foreground,
                 selected_background: c.search_selected_background,
             }),
             bell_flash: bell_alpha,
-            bell_border: self.bell_border,
+            bell_border: self.sh.bell_border.get(),
             bg_opacity,
             cell_bg_opacity: self
+                .sh
                 .app
                 .config(|c| crate::config::cell_bg_alpha(c.background_opacity_cells, bg_opacity)),
-            pad_mode: self.app.config(|c| c.window_padding_color),
+            pad_mode: self.sh.app.config(|c| c.window_padding_color),
             hints: &hint_spans,
             hint_digits: &hint_digits,
             pad_x: self.pad_x,
             pad_y: self.pad_y,
             font_synthetic_bold: self
+                .sh
                 .app
                 .config(|c| c.font_synthetic.unwrap_or((true, true)).0),
             font_synthetic_italic: self
+                .sh
                 .app
                 .config(|c| c.font_synthetic.unwrap_or((true, true)).1),
-            bell_color: self.app.config(|c| c.visual_bell_color),
+            bell_color: self.sh.app.config(|c| c.visual_bell_color),
             // `font-thicken` × `font-thicken-strength` (0-255, 0 =
             // lightest): overdraw offset in px, 0.0 disables.
-            font_thicken: self.app.config(|c| {
+            font_thicken: self.sh.app.config(|c| {
                 if c.font_thicken {
                     0.15 + 0.45 * f32::from(c.font_thicken_strength) / 255.0
                 } else {
                     0.0
                 }
             }),
-            bold_color: self.app.config(|c| c.bold_color),
-            shaping_break_cursor: self.app.config(|c| c.font_shaping_break),
-            cursor_blink: self.app.config(|c| c.cursor_blink),
-            faint_opacity: self.app.config(|c| c.faint_opacity),
-            min_contrast: self.app.config(|c| c.minimum_contrast),
-            selection_invert: self.app.config(|c| c.selection_invert),
-            hover_link: &self.hover_link,
+            bold_color: self.sh.app.config(|c| c.bold_color),
+            shaping_break_cursor: self.sh.app.config(|c| c.font_shaping_break),
+            cursor_blink: self.sh.app.config(|c| c.cursor_blink),
+            faint_opacity: self.sh.app.config(|c| c.faint_opacity),
+            min_contrast: self.sh.app.config(|c| c.minimum_contrast),
+            selection_invert: self.sh.app.config(|c| c.selection_invert),
+            hover_link: &hover_link,
             bg_image,
-            unfocused_fill: self.app.config(|c| c.unfocused_split_fill),
-            link_osc8: self.app.config(|c| c.link_osc8),
-            progress: self.session.progress.snapshot(),
-            cursor_thickness: self.app.config(|c| {
+            unfocused_fill: self.sh.app.config(|c| c.unfocused_split_fill),
+            link_osc8: self.sh.app.config(|c| c.link_osc8),
+            progress: self.sh.session.progress.snapshot(),
+            cursor_thickness: self.sh.app.config(|c| {
                 if c.adjust_cursor_thickness == 0 {
                     1.0
                 } else {
                     c.adjust_cursor_thickness as f32 / 100.0
                 }
             }),
-            cursor_height: self.app.config(|c| {
+            cursor_height: self.sh.app.config(|c| {
                 if c.adjust_cursor_height == 0 {
                     1.0
                 } else {
                     c.adjust_cursor_height as f32 / 100.0
                 }
             }),
-            underline_adjust: self.app.config(|c| {
+            underline_adjust: self.sh.app.config(|c| {
                 (
                     c.adjust_underline_position as f32,
                     if c.adjust_underline_thickness == 0 {
@@ -1234,7 +1612,7 @@ impl TermSurface {
                     },
                 )
             }),
-            strikethrough_adjust: self.app.config(|c| {
+            strikethrough_adjust: self.sh.app.config(|c| {
                 (
                     c.adjust_strikethrough_position as f32,
                     if c.adjust_strikethrough_thickness == 0 {
@@ -1250,8 +1628,8 @@ impl TermSurface {
         let (pad, pad_y) = (self.pad_x, self.pad_y);
         let dropped = RefCell::new(Vec::<u32>::new());
         let mut status_guards: Vec<Box<dyn std::any::Any>> = Vec::new();
-        let session_for_drop = Rc::clone(&self.session);
-        let tick_for_drop = self.frame_tick.clone();
+        let session_for_drop = Rc::clone(&self.sh.session);
+        let tick_for_drop = self.sh.frame_tick.clone();
         let mut draw_img = |target_cx: &mut Cx, img: &crate::kitty::KittyImage| {
             let row = img.line - top;
             let rows = if img.rows > 0 {
@@ -1305,7 +1683,7 @@ impl TermSurface {
                 UiRect::new(UiPoint::new(x, y), UiSize::new(w, h)),
             );
         };
-        let images = self.session.kitty.borrow();
+        let images = self.sh.session.kitty.borrow();
         let (_, cursor_uniform) = scene::draw_term(cx, &term, &mut ctx, &mut |r| {
             for img in images.images.iter().filter(|i| i.z < 0) {
                 draw_img(r, img);
@@ -1320,14 +1698,16 @@ impl TermSurface {
         let dropped = dropped.take();
         drop(images);
         if !dropped.is_empty() {
-            self.session
+            self.sh
+                .session
                 .kitty
                 .borrow_mut()
                 .images
                 .retain(|i| !dropped.contains(&i.id));
         }
         self.last_cursor_uniform = cursor_uniform;
-        self.session
+        self.sh
+            .session
             .note_shader_cursor(cursor_uniform, width, height);
     }
 
@@ -1408,8 +1788,8 @@ impl TermSurface {
         self.sync_a11y_value();
 
         if self.input_stats {
-            let keys = std::mem::take(&mut self.stat_keys);
-            let events = std::mem::take(&mut self.stat_events);
+            let keys = self.stat_keys.take();
+            let events = self.stat_events.take();
             let ms = draw_start.elapsed().as_secs_f64() * 1000.0;
             log::debug!(
                 target: "hydroterm::stats",
@@ -1420,7 +1800,7 @@ impl TermSurface {
             );
         }
 
-        cursor_blinking || bell_live || resize_live || self.search.is_some()
+        cursor_blinking || bell_live || resize_live || self.search.borrow().is_some()
     }
 
     pub(super) fn sync_a11y_value(&self) {
@@ -1428,52 +1808,6 @@ impl TermSurface {
         if self.a11y_value.snapshot() != next {
             self.a11y_value.set(next);
         }
-    }
-
-    pub(super) fn ensure_wake_installed(&mut self) {
-        if self.wake_task.is_some() {
-            return;
-        }
-        self.install_wake();
-    }
-
-    pub(super) fn install_wake(&mut self) {
-        let (tx, rx) = async_channel::unbounded::<()>();
-        let epoch = self.session.terminal.proxy.set_wake({
-            let tx = tx.clone();
-            move || {
-                let _ = tx.try_send(());
-            }
-        });
-        self.wake_epoch.set(epoch);
-        self.wake_alive.set(true);
-        let _ = tx.try_send(());
-        let alive = Rc::clone(&self.wake_alive);
-        let content_gen = Rc::clone(&self.content_gen);
-        let app = self.app.clone();
-        let session_id = self.session.id;
-        let tick = self.frame_tick.clone();
-        let sniff = std::env::var_os("HYDRO_SNIFF").is_some();
-        self.wake_task = Some(Box::new(spawn_local(async move {
-            while rx.recv().await.is_ok() {
-                if !alive.get() {
-                    break;
-                }
-                while rx.try_recv().is_ok() {}
-                content_gen.set(content_gen.get() + 1);
-                if sniff {
-                    log::debug!(
-                        target: "hydroterm::sniff",
-                        session = session_id,
-                        generation = content_gen.get(),
-                        "wake drain"
-                    );
-                }
-                app.note_activity(session_id);
-                tick.set(tick.snapshot().wrapping_add(1));
-            }
-        })));
-        self.wake_tx = Some(tx);
     }
 
     pub(super) fn accessibility_value_text(&self) -> Option<String> {
@@ -1486,63 +1820,40 @@ impl TermSurface {
             Point::new(Line(bottom), grid.last_column()),
         ))
     }
-
-    /// Build the public [`Canvas`] view (with `.on_input`, `.on_ime_caret`,
-    /// `.offered_label`, and `.offered_value`) together with its reactive
-    /// pointer-cursor binding and mount-time wake installer.
-    pub fn into_canvas(self) -> (Canvas, Binding<CursorStyle>, impl Fn() + Clone + 'static) {
-        let hover_cursor = self.hover_cursor.clone();
-        let frame_tick = self.frame_tick.clone();
-        let a11y_value = self.a11y_value.clone();
-        let surface = Rc::new(RefCell::new(self));
-        let draw_surface = Rc::clone(&surface);
-        let input_surface = Rc::clone(&surface);
-        let caret_surface = Rc::clone(&surface);
-        let wake_surface = Rc::clone(&surface);
-        let install_on_mount = move || {
-            wake_surface.borrow_mut().ensure_wake_installed();
-        };
-        let canvas = Canvas::new(move |cx| {
-            let size = cx.size();
-            let clock = cx.time();
-            let tick_for_clock = frame_tick.clone();
-            cx.scope(size.zip(&frame_tick), move |inner_cx, &(box_size, _)| {
-                if box_size.width <= 0.0 || box_size.height <= 0.0 {
-                    return;
-                }
-                let animate = draw_surface.borrow_mut().render_canvas(
-                    inner_cx,
-                    box_size.width,
-                    box_size.height,
-                );
-                if animate {
-                    let tick = tick_for_clock.clone();
-                    let guard = clock.watch(move |_| {
-                        tick.set(tick.snapshot().wrapping_add(1));
-                    });
-                    inner_cx.keep(guard);
-                }
-            });
-        })
-        .offered_label(Some(Str::from_static("Terminal")))
-        .offered_value(a11y_value)
-        .on_input(move |event| {
-            input_surface.borrow_mut().handle_input(event);
-        })
-        .on_ime_caret(move || caret_surface.borrow().ime_caret_rect());
-        (canvas, hover_cursor, install_on_mount)
-    }
 }
 
-impl Drop for TermSurface {
-    fn drop(&mut self) {
-        self.wake_alive.set(false);
-        if let Some(tx) = &self.wake_tx {
-            let _ = tx.try_send(());
+impl InputState {
+    // -- input handlers ------------------------------------------------------
+
+    pub(super) fn on_focus(&self, gained: bool) {
+        self.focused.set(gained);
+        self.session.set_shader_focused(gained);
+        // Last-focused pane ⇒ its window is the menu-bar's dispatch
+        // target (frontmost approximation: focus moves with clicks and
+        // window activation).
+        #[cfg(target_os = "macos")]
+        if gained {
+            self.app.mark_frontmost();
         }
-        self.session
-            .terminal
-            .proxy
-            .clear_wake(self.wake_epoch.get());
+        if !gained {
+            self.held_mod_codes.borrow_mut().clear();
+        }
+        if gained {
+            self.app.focus_pane(self.session.id);
+        } else if self.app.is_quick_app() && self.app.config(|c| c.quick_terminal_autohide) {
+            // `quick-terminal-autohide`: the drop-down's surface losing
+            // window focus closes the window (Ghostty). This runs at
+            // Focus(false), so the closed state takes effect only when
+            // focus actually leaves — not while the window is fading out.
+            self.app.close_quick();
+        }
+        let mode = *self.session.terminal.term.lock().mode();
+        if mode.contains(TermMode::FOCUS_IN_OUT) {
+            self.write(if gained {
+                b"\x1b[I".to_vec()
+            } else {
+                b"\x1b[O".to_vec()
+            });
+        }
     }
 }

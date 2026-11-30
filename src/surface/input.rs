@@ -12,15 +12,16 @@ pub(super) fn natural_mod(code: Code) -> Modifiers {
     }
 }
 
-impl TermSurface {
+impl InputState {
     /// `key-remap` (Ghostty): translate the held physical modifier
     /// keys through the config map into the effective `Modifiers`.
     /// Bits the event reports but no tracked key explains (a press we
     /// never saw) pass through untouched.
     pub(super) fn effective_mods(&self, mods: Modifiers) -> Modifiers {
-        if self.held_mod_codes.is_empty() {
+        if self.held_mod_codes.borrow().is_empty() {
             return mods;
         }
+        let held_codes: Vec<Code> = self.held_mod_codes.borrow().iter().copied().collect();
         self.app.config(|c| {
             let remap = &c.key_remap;
             if remap.is_empty() {
@@ -28,7 +29,7 @@ impl TermSurface {
             }
             let mut seen = Modifiers::empty();
             let mut out = Modifiers::empty();
-            for &code in &self.held_mod_codes {
+            for &code in &held_codes {
                 let natural = natural_mod(code);
                 seen |= natural;
                 out |= remap
@@ -44,18 +45,18 @@ impl TermSurface {
     /// Track a held/released physical modifier `Code` (no-op for
     /// non-modifier keys). Runs at the top of `on_key` so the updated
     /// set is what `effective_mods` sees for this same event.
-    pub(super) fn track_held_modifier(&mut self, pressed: bool, code: Code) {
+    pub(super) fn track_held_modifier(&self, pressed: bool, code: Code) {
         if natural_mod(code).is_empty() {
             return;
         }
         if pressed {
-            self.held_mod_codes.insert(code);
+            self.held_mod_codes.borrow_mut().insert(code);
         } else {
-            self.held_mod_codes.remove(&code);
+            self.held_mod_codes.borrow_mut().remove(&code);
         }
     }
 
-    pub(super) fn on_key(&mut self, pressed: bool, key: &Key, code: Code, mods: Modifiers) -> bool {
+    pub(super) fn on_key(&self, pressed: bool, key: &Key, code: Code, mods: Modifiers) -> bool {
         if pressed {
             self.clear_notify_badge();
         }
@@ -69,7 +70,7 @@ impl TermSurface {
         if pressed && self.app.settings_open.snapshot() && self.settings_key(key, mods) {
             return true;
         }
-        if pressed && self.search.is_some() && self.search_key(key, mods) {
+        if pressed && self.search.borrow().is_some() && self.search_key(key, mods) {
             return true;
         }
         if pressed && self.session.title_prompt_open.snapshot() && self.title_prompt_key(key, mods)
@@ -99,7 +100,7 @@ impl TermSurface {
                 Key::Named(NamedKey::Escape) => self.clipboard_read_confirm(false),
                 _ => {}
             }
-            self.suppress_key_text = true;
+            self.suppress_key_text.set(true);
             return true;
         }
         // `confirm-close` snackbar: Enter closes, Escape cancels —
@@ -122,15 +123,15 @@ impl TermSurface {
         // URL hint mode captures keys: digits/Backspace feed the buffer,
         // Enter opens, Escape cancels — everything else cancels and falls
         // through to normal handling.
-        if pressed && self.hints.is_some() && self.hint_key(key) {
-            self.suppress_key_text = true;
+        if pressed && self.hints.borrow().is_some() && self.hint_key(key) {
+            self.suppress_key_text.set(true);
             return true;
         }
         // Keyboard selection mode (`start_selection`): navigation keys
         // extend the mark, Enter copies, Escape cancels; any other key
         // exits and falls through to normal handling.
-        if pressed && self.keysel.is_some() && self.keysel_key(key) {
-            self.suppress_key_text = true;
+        if pressed && self.keysel.get().is_some() && self.keysel_key(key) {
+            self.suppress_key_text.set(true);
             return true;
         }
         let mode = *self.session.terminal.term.lock().mode();
@@ -203,7 +204,7 @@ impl TermSurface {
                         if trig.unconsumed && !trig.all && !trig.global {
                             fired_unconsumed = true;
                         } else {
-                            self.suppress_key_text = true;
+                            self.suppress_key_text.set(true);
                             return true;
                         }
                     }
@@ -228,13 +229,13 @@ impl TermSurface {
                     // fall through
                 } else {
                     self.do_action(action);
-                    self.suppress_key_text = true;
+                    self.suppress_key_text.set(true);
                     return true;
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     self.do_action(action);
-                    self.suppress_key_text = true;
+                    self.suppress_key_text.set(true);
                     return true;
                 }
             }
@@ -276,16 +277,11 @@ impl TermSurface {
     /// flush every press); a broken sequence encodes every captured
     /// press to the program unless a `catch_all` bind ignores the
     /// breaking key.
-    pub(super) fn seq_resolve(
-        &mut self,
-        probe: SeqProbe,
-        cand: Vec<SeqPress>,
-        mode: TermMode,
-    ) -> bool {
+    pub(super) fn seq_resolve(&self, probe: SeqProbe, cand: Vec<SeqPress>, mode: TermMode) -> bool {
         match probe {
             SeqProbe::Continue => {
                 *self.session.pending_seq.borrow_mut() = cand;
-                self.suppress_key_text = true;
+                self.suppress_key_text.set(true);
                 true
             }
             SeqProbe::Miss => self.seq_flush(cand, mode),
@@ -299,7 +295,7 @@ impl TermSurface {
                 };
                 if matches!(action, TermAction::EndKeySequence) {
                     self.write_seq_presses(&cand[..cand.len().saturating_sub(1)], mode);
-                    self.suppress_key_text = true;
+                    self.suppress_key_text.set(true);
                     return true;
                 }
                 if trig.performable && !self.action_performable(&action) {
@@ -326,7 +322,7 @@ impl TermSurface {
                         self.session.key_tables.borrow_mut().remove(pos);
                     }
                 }
-                self.suppress_key_text = true;
+                self.suppress_key_text.set(true);
                 true
             }
         }
@@ -335,7 +331,7 @@ impl TermSurface {
     /// Broken sequence (Ghostty): encode every captured press to the
     /// program as if no keybind existed — unless a `catch_all` bind
     /// ignoring the breaking key drops the sequence silently.
-    pub(super) fn seq_flush(&mut self, cand: Vec<SeqPress>, mode: TermMode) -> bool {
+    pub(super) fn seq_flush(&self, cand: Vec<SeqPress>, mode: TermMode) -> bool {
         let tables: Vec<String> = self
             .session
             .key_tables
@@ -351,18 +347,18 @@ impl TermSurface {
         });
         self.session.pending_seq.borrow_mut().clear();
         if ignored {
-            self.suppress_key_text = true;
+            self.suppress_key_text.set(true);
             return true;
         }
         self.seq_flush_raw(cand, mode)
     }
 
     /// Encode every press in `cand` and write it to the PTY.
-    pub(super) fn seq_flush_raw(&mut self, cand: Vec<SeqPress>, mode: TermMode) -> bool {
+    pub(super) fn seq_flush_raw(&self, cand: Vec<SeqPress>, mode: TermMode) -> bool {
         self.write_seq_presses(&cand, mode);
         self.clear_selection_on_input();
         self.hide_cursor_on_typing();
-        self.suppress_key_text = true;
+        self.suppress_key_text.set(true);
         let _ = self.snap_to_bottom_if_scrolled();
         true
     }
@@ -372,7 +368,7 @@ impl TermSurface {
     /// whose text would normally arrive on the following TextInput
     /// event writes its own bytes — that TextInput is suppressed while
     /// the sequence resolves.
-    pub(super) fn write_seq_presses(&mut self, presses: &[SeqPress], mode: TermMode) {
+    pub(super) fn write_seq_presses(&self, presses: &[SeqPress], mode: TermMode) {
         for p in presses {
             if let Some(bytes) = key_to_bytes(&p.key, p.code, p.mods, mode) {
                 self.write(bytes);
@@ -387,7 +383,7 @@ impl TermSurface {
     /// keeps keyboard focus — the TextField can't be focused
     /// programmatically, water-rs/hydrolysis#90 — so the binding is driven
     /// from here; a focused field also writes the same binding directly).
-    pub(super) fn palette_key(&mut self, key: &Key, mods: Modifiers) -> bool {
+    pub(super) fn palette_key(&self, key: &Key, mods: Modifiers) -> bool {
         match key {
             Key::Named(NamedKey::Enter) => {
                 let sel = self.app.palette_sel.snapshot().unwrap_or(0);
@@ -449,7 +445,7 @@ impl TermSurface {
     /// edits; text arrives via `on_text` (same unfocusable-TextField
     /// caveat as the palette — hydrolysis#90 — so the binding is
     /// driven here).
-    pub(super) fn title_prompt_key(&mut self, key: &Key, mods: Modifiers) -> bool {
+    pub(super) fn title_prompt_key(&self, key: &Key, mods: Modifiers) -> bool {
         match key {
             Key::Named(NamedKey::Enter) => {
                 let q = self.session.title_query.snapshot();
@@ -493,7 +489,7 @@ impl TermSurface {
     }
 
     /// Feed one key into search state. Returns true when consumed.
-    pub(super) fn search_key(&mut self, key: &Key, mods: Modifiers) -> bool {
+    pub(super) fn search_key(&self, key: &Key, mods: Modifiers) -> bool {
         match key {
             Key::Named(NamedKey::Enter) => {
                 // Enter: next match; Shift+Enter: previous.
@@ -550,7 +546,7 @@ impl TermSurface {
     /// Feed one key into the open settings page: Enter applies, Escape
     /// closes, printable keys are swallowed (edits go through the
     /// controls' own focus/pointer path).
-    pub(super) fn settings_key(&mut self, key: &Key, mods: Modifiers) -> bool {
+    pub(super) fn settings_key(&self, key: &Key, mods: Modifiers) -> bool {
         match key {
             Key::Named(NamedKey::Enter) => {
                 self.app.apply_settings();
@@ -577,7 +573,7 @@ impl TermSurface {
     /// performed right now (Ghostty): an unperformable bind does not
     /// consume the keypress and the event falls through to normal
     /// input as if the bind were absent.
-    pub(super) fn action_performable(&mut self, action: &TermAction) -> bool {
+    pub(super) fn action_performable(&self, action: &TermAction) -> bool {
         match action {
             // Selection-scoped actions need a live selection.
             TermAction::Copy
@@ -597,7 +593,7 @@ impl TermSurface {
                 .is_empty(),
             // URL copy needs a link under the pointer.
             TermAction::CopyUrlToClipboard => {
-                let (x, y) = self.pointer_at;
+                let (x, y) = self.pointer_at.get();
                 self.link_at(self.grid_point(x, y)).is_some()
             }
             // Paste reads each clipboard synchronously.
@@ -619,7 +615,7 @@ impl TermSurface {
             | TermAction::ClearScrollback => {
                 self.session.terminal.term.lock().grid().history_size() > 0
             }
-            TermAction::NavigateSearch(_) | TermAction::EndSearch => self.search.is_some(),
+            TermAction::NavigateSearch(_) | TermAction::EndSearch => self.search.borrow().is_some(),
             // Everything else is performable whenever dispatched.
             _ => true,
         }
@@ -627,18 +623,18 @@ impl TermSurface {
 
     /// `mouse-hide-while-typing`: hide the pointer on real typed input via
     /// `CursorStyle::Hidden`.
-    pub(super) fn hide_cursor_on_typing(&mut self) {
+    pub(super) fn hide_cursor_on_typing(&self) {
         if !self.app.config(|c| c.mouse_hide_typing) {
             return;
         }
-        self.typing_hidden = true;
+        self.typing_hidden.set(true);
         self.sync_hover_cursor();
     }
 
     /// Append typed text — palette query while open, search query when
     /// searching, else PTY. Returns true when the text changed scene or
     /// UI state (needs a frame); PTY passthrough returns false.
-    pub(super) fn on_text(&mut self, text: &str) -> bool {
+    pub(super) fn on_text(&self, text: &str) -> bool {
         if self.app.settings_open.snapshot() {
             return true;
         }
@@ -656,7 +652,7 @@ impl TermSurface {
             self.session.title_query.set_from(q);
             return true;
         }
-        if self.search.is_some() {
+        if self.search.borrow().is_some() {
             let mut q = self.session.search_query.snapshot().to_string();
             q.push_str(text);
             self.session.search_query.set_from(q);
@@ -671,7 +667,7 @@ impl TermSurface {
         }
         // Hint-mode digits are already consumed by `hint_key`'s Character
         // arm — swallow the paired TextInput so nothing reaches the PTY.
-        if self.hints.is_some() {
+        if self.hints.borrow().is_some() {
             return true;
         }
         // ANSI KAM: committed text (the IME/composition path — xdotool
@@ -687,52 +683,7 @@ impl TermSurface {
         self.snap_to_bottom_if_scrolled()
     }
 
-    /// `selection-clear-on-typing` (Ghostty default true): a keypress
-    /// that produced PTY bytes — or the start of an IME composition —
-    /// drops the selection highlight. `= false` keeps it (click and
-    /// Escape still clear manually).
-    pub(super) fn clear_selection_on_input(&mut self) {
-        if !self.app.config(|c| c.selection_clear_on_typing) {
-            return;
-        }
-        let mut term = self.session.terminal.term.lock();
-        term.selection = None;
-    }
-
-    /// Keyboard input bound for the PTY snaps the viewport back to the
-    /// live edge — the alacritty/kitty convention; `scroll-to-bottom`
-    /// without `keystroke` leaves the viewport where the user scrolled it.
-    /// Returns true when the viewport moved (needs a frame).
-    pub(super) fn snap_to_bottom_if_scrolled(&mut self) -> bool {
-        if !self.app.config(|c| c.scroll_bottom_keystroke) {
-            return false;
-        }
-        self.snap_viewport_to_bottom()
-    }
-
-    /// Paste-like interactions (`paste_text` — menu paste, Shift+Insert,
-    /// middle-click PRIMARY, drop, confirmed paste) snap the viewport to
-    /// the cursor under `scroll-to-cursor` — a separate gate from
-    /// `scroll-to-bottom`'s `keystroke` item, which covers key bytes only.
-    pub(super) fn snap_to_cursor_if_scrolled(&mut self) -> bool {
-        if !self.app.config(|c| c.scroll_to_cursor) {
-            return false;
-        }
-        self.snap_viewport_to_bottom()
-    }
-
-    /// Shared snap: scroll to the live edge if the user has scrolled
-    /// back. Returns true when the viewport moved (needs a frame).
-    pub(super) fn snap_viewport_to_bottom(&mut self) -> bool {
-        let mut term = self.session.terminal.term.lock();
-        if term.grid().display_offset() == 0 {
-            return false;
-        }
-        term.scroll_display(Scroll::Bottom);
-        true
-    }
-
-    pub(super) fn on_pointer_move(&mut self, x: f64, y: f64) {
+    pub(super) fn on_pointer_move(&self, x: f64, y: f64) {
         // `focus-follows-mouse`: entering this pane records it as the
         // tab's focused split (app-level record — GUI key focus still
         // needs a press until hydrolysis#126).
@@ -745,18 +696,18 @@ impl TermSurface {
         // `mouse-shift-capture`: under mouse reporting a shifted press/
         // drag bypasses the program and selects locally — unless
         // `always`, which reports the event (shift bit included).
-        let shift_override = self.modifiers.contains(Modifiers::SHIFT)
+        let shift_override = self.modifiers.get().contains(Modifiers::SHIFT)
             && self
                 .app
                 .config(|c| c.mouse_shift_capture != MouseShiftCapture::Always);
         if mode.intersects(TermMode::MOUSE_MODE) && !shift_override {
             // Drag while held, else any-cell motion tracking (1003) isn't in
             // TermMode — only report while a button is held (button-motion).
-            if let Some(button) = self.held_button {
+            if let Some(button) = self.held_button.get() {
                 if let Some(bytes) = mouse::encode(
                     MouseAction::Drag(button),
                     CellPos { col, row },
-                    self.modifiers,
+                    self.modifiers.get(),
                     mode,
                 ) {
                     self.write(bytes);
@@ -764,7 +715,7 @@ impl TermSurface {
             } else if let Some(bytes) = mouse::encode(
                 MouseAction::Motion,
                 CellPos { col, row },
-                self.modifiers,
+                self.modifiers.get(),
                 mode,
             ) {
                 self.write(bytes);
@@ -773,7 +724,7 @@ impl TermSurface {
 
         self.update_hover(x, y);
 
-        if self.selecting {
+        if self.selecting.get() {
             let point = self.grid_point(x, y);
             let side = self.cell_side(x);
             let mut term = self.session.terminal.term.lock();
@@ -812,8 +763,8 @@ impl TermSurface {
     /// encloses the surface), so this runs on every pointer move — the
     /// press's move arrives before the claim — and on grid scrolls,
     /// which re-map the cell under a still pointer.
-    pub(super) fn refresh_menu_ctx(&mut self) {
-        let (x, y) = self.pointer_at;
+    pub(super) fn refresh_menu_ctx(&self) {
+        let (x, y) = self.pointer_at.get();
         let ctx = crate::app::MenuCtx {
             url: self.link_at(self.grid_point(x, y)).map(Str::from),
             sel: self.session.terminal.term.lock().selection.is_some(),
@@ -825,8 +776,8 @@ impl TermSurface {
     /// underline the link under the pointer and switch the cursor to a
     /// pointing hand. Re-runs on pointer moves and on modifier-chord
     /// changes.
-    pub(super) fn update_hover(&mut self, x: f64, y: f64) {
-        self.pointer_at = (x, y);
+    pub(super) fn update_hover(&self, x: f64, y: f64) {
+        self.pointer_at.set((x, y));
         if self
             .app
             .config(|c| c.right_click_action == crate::config::RightClickAction::ContextMenu)
@@ -835,19 +786,20 @@ impl TermSurface {
         }
         // `link-hover = false` disables the whole hover response —
         // underline, pointer cursor and preview chip (Ghostty).
-        let segs =
-            if self.modifiers.contains(self.link_modifier()) && self.app.config(|c| c.link_hover) {
-                self.link_span_at(self.grid_point(x, y))
-            } else {
-                Vec::new()
-            };
-        if segs != self.hover_link {
-            self.hover_link = segs;
+        let segs = if self.modifiers.get().contains(self.link_modifier())
+            && self.app.config(|c| c.link_hover)
+        {
+            self.link_span_at(self.grid_point(x, y))
+        } else {
+            Vec::new()
+        };
+        if segs != *self.hover_link.borrow() {
+            *self.hover_link.borrow_mut() = segs;
         }
         // `link-previews` — the hovered link's target in the pane's
         // status chip; `osc8` previews only stored hyperlinks, since a
         // detected URL's text may differ from its target (Ghostty).
-        let hover_text = if self.hover_link.is_empty()
+        let hover_text = if self.hover_link.borrow().is_empty()
             || self.app.config(|c| c.link_previews) == crate::config::LinkPreviews::False
         {
             String::new()
@@ -934,7 +886,7 @@ impl TermSurface {
     }
 
     pub(super) fn on_pointer_button(
-        &mut self,
+        &self,
         pressed: bool,
         button: SurfacePointerButton,
         x: f64,
@@ -945,20 +897,22 @@ impl TermSurface {
 
         // `mouse-shift-capture`: same gate as motion — shift bypasses
         // reporting unless `always`.
-        let shift_override = self.modifiers.contains(Modifiers::SHIFT)
+        let shift_override = self.modifiers.get().contains(Modifiers::SHIFT)
             && self
                 .app
                 .config(|c| c.mouse_shift_capture != MouseShiftCapture::Always);
         if mode.intersects(TermMode::MOUSE_MODE) && !shift_override {
             let action = if pressed {
                 let b = mouse::press_button(button);
-                self.held_button = Some(b);
+                self.held_button.set(Some(b));
                 MouseAction::Press(b)
             } else {
-                self.held_button = None;
+                self.held_button.set(None);
                 MouseAction::Release
             };
-            if let Some(bytes) = mouse::encode(action, CellPos { col, row }, self.modifiers, mode) {
+            if let Some(bytes) =
+                mouse::encode(action, CellPos { col, row }, self.modifiers.get(), mode)
+            {
                 self.write(bytes);
             }
             return;
@@ -969,7 +923,7 @@ impl TermSurface {
             match button {
                 SurfacePointerButton::Primary => {
                     // <open-link-modifier>+click opens a link.
-                    if self.modifiers.contains(self.link_modifier())
+                    if self.modifiers.get().contains(self.link_modifier())
                         && self.open_link_at(self.grid_point(x, y))
                     {
                         return;
@@ -978,6 +932,7 @@ impl TermSurface {
                     let now = Instant::now();
                     let count = self
                         .last_click
+                        .get()
                         .filter(|(t, r, c, _)| {
                             now.duration_since(*t)
                                 < Duration::from_millis(self.app.config(|c| c.click_interval))
@@ -987,7 +942,7 @@ impl TermSurface {
                         .map(|(_, _, _, n)| n + 1)
                         .unwrap_or(1);
                     self.click_count_reset(count);
-                    let ty = if self.modifiers.contains(Modifiers::ALT) {
+                    let ty = if self.modifiers.get().contains(Modifiers::ALT) {
                         SelectionType::Block
                     } else {
                         match count {
@@ -1001,8 +956,8 @@ impl TermSurface {
                     let mut term = self.session.terminal.term.lock();
                     term.selection = Some(Selection::new(ty, point, side));
                     drop(term);
-                    self.selecting = true;
-                    self.last_click = Some((now, row, col, count));
+                    self.selecting.set(true);
+                    self.last_click.set(Some((now, row, col, count)));
                 }
                 SurfacePointerButton::Middle => {
                     // `middle-click-action`: `primary-paste` pastes the
@@ -1072,7 +1027,7 @@ impl TermSurface {
                 _ => {}
             }
         } else if button == SurfacePointerButton::Primary {
-            self.selecting = false;
+            self.selecting.set(false);
             let mut term = self.session.terminal.term.lock();
             if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
                 // Click without drag (tiny movement) clears the selection.
@@ -1100,29 +1055,29 @@ impl TermSurface {
         }
     }
 
-    pub(super) fn click_count_reset(&mut self, count: u8) {
+    pub(super) fn click_count_reset(&self, count: u8) {
         // Beyond triple-click the count wraps back to a simple drag.
         if count > 3 {
-            self.last_click = None;
+            self.last_click.set(None);
         }
     }
 
-    pub(super) fn on_scroll(&mut self, x: f64, y: f64, _dx: f64, dy: f64, unit: ScrollUnit) {
+    pub(super) fn on_scroll(&self, x: f64, y: f64, _dx: f64, dy: f64, unit: ScrollUnit) {
         let (col, row) = self.viewport_cell(x, y);
         let mode = self.mouse_mode();
 
         let lines_delta = match unit {
             ScrollUnit::Line => dy,
             ScrollUnit::Pixel => {
-                let h = self.fonts.metrics.cell_h as f64;
-                self.scroll_accum_px += dy;
-                let lines = (self.scroll_accum_px / h).trunc();
-                self.scroll_accum_px -= lines * h;
+                let h = self.geometry.get().metrics.cell_h as f64;
+                let accum = self.scroll_accum_px.get() + dy;
+                let lines = (accum / h).trunc();
+                self.scroll_accum_px.set(accum - lines * h);
                 lines
             }
         } * f64::from(self.app.config(|c| c.mouse_scroll_multiplier));
 
-        let shift_override = self.modifiers.contains(Modifiers::SHIFT)
+        let shift_override = self.modifiers.get().contains(Modifiers::SHIFT)
             && self
                 .app
                 .config(|c| c.mouse_shift_capture != MouseShiftCapture::Always);
@@ -1132,7 +1087,7 @@ impl TermSurface {
                     if let Some(bytes) = mouse::encode(
                         MouseAction::Wheel(btn),
                         CellPos { col, row },
-                        self.modifiers,
+                        self.modifiers.get(),
                         mode,
                     ) {
                         self.write(bytes);
@@ -1159,7 +1114,7 @@ impl TermSurface {
             return;
         }
 
-        self.hints = None; // viewport moved — stale chips would mislead
+        *self.hints.borrow_mut() = None; // viewport moved — stale chips would mislead
         let mut term = self.session.terminal.term.lock();
         term.scroll_display(Scroll::Delta(-lines_delta as i32));
         drop(term);
@@ -1174,7 +1129,7 @@ impl TermSurface {
 
     // -- canvas plumbing ------------------------------------------------------
 
-    pub fn handle_input(&mut self, event: &SurfaceInputEvent) {
+    pub fn handle_input(&self, event: &SurfaceInputEvent) {
         if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
             log::debug!(
                 target: "hydroterm::input",
@@ -1184,12 +1139,13 @@ impl TermSurface {
             );
         }
         if self.input_stats {
-            self.stat_events += 1;
+            self.stat_events.set(self.stat_events.get() + 1);
             if let SurfaceInputEvent::Key { pressed: true, .. } = event {
-                self.stat_keys += 1;
-                let n = self.stat_keys;
+                self.stat_keys.set(self.stat_keys.get() + 1);
+                let n = self.stat_keys.get();
                 let now = Instant::now();
-                if let Some(prev) = self.last_key_at.replace(now) {
+                let prev = self.last_key_at.replace(Some(now));
+                if let Some(prev) = prev {
                     let gap = (now - prev).as_secs_f64() * 1000.0;
                     log::debug!(
                         target: "hydroterm::stats",
@@ -1206,14 +1162,14 @@ impl TermSurface {
                 true
             }
             SurfaceInputEvent::Modifiers(mods) => {
-                self.modifiers = self.effective_mods(*mods);
-                let (x, y) = self.pointer_at;
+                self.modifiers.set(self.effective_mods(*mods));
+                let (x, y) = self.pointer_at.get();
                 self.update_hover(x, y);
                 false
             }
             SurfaceInputEvent::PointerMove { position } => {
-                if self.typing_hidden {
-                    self.typing_hidden = false;
+                if self.typing_hidden.get() {
+                    self.typing_hidden.set(false);
                     self.sync_hover_cursor();
                 }
                 let (w, h) = self.session.pane_px.snapshot();
@@ -1228,13 +1184,13 @@ impl TermSurface {
                 position,
                 ..
             } => {
-                if self.typing_hidden {
-                    self.typing_hidden = false;
+                if self.typing_hidden.get() {
+                    self.typing_hidden.set(false);
                     self.sync_hover_cursor();
                 }
                 let (w, h) = self.session.pane_px.snapshot();
                 let (px, py) = (position.x as f32, position.y as f32);
-                self.shader_click = (px, py, *pressed);
+                self.shader_click.set((px, py, *pressed));
                 self.session
                     .note_shader_mouse_button(px, py, *pressed, w, h);
                 self.on_pointer_button(*pressed, *button, position.x, position.y);
@@ -1268,7 +1224,7 @@ impl TermSurface {
                     );
                 }
                 if *pressed {
-                    self.suppress_key_text = false;
+                    self.suppress_key_text.set(false);
                 }
                 self.on_key(*pressed, key, *code, *modifiers)
             }
@@ -1276,8 +1232,8 @@ impl TermSurface {
                 if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
                     log::debug!(target: "hydroterm::input", ?text, "text");
                 }
-                if self.suppress_key_text {
-                    self.suppress_key_text = false;
+                if self.suppress_key_text.get() {
+                    self.suppress_key_text.set(false);
                     false
                 } else {
                     self.on_text(text.as_str())
@@ -1287,7 +1243,7 @@ impl TermSurface {
                 if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
                     log::debug!(target: "hydroterm::input", "ime start");
                 }
-                self.preedit = Some((String::new(), 0));
+                *self.preedit.borrow_mut() = Some((String::new(), 0));
                 self.clear_selection_on_input();
                 true
             }
@@ -1299,14 +1255,14 @@ impl TermSurface {
                     Some(c) => *c,
                     None => text.len(),
                 };
-                self.preedit = Some((text.to_string(), caret_pos));
+                *self.preedit.borrow_mut() = Some((text.to_string(), caret_pos));
                 true
             }
             SurfaceInputEvent::CompositionCommit(text) => {
                 if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
                     log::debug!(target: "hydroterm::input", ?text, "ime commit");
                 }
-                self.preedit = None;
+                *self.preedit.borrow_mut() = None;
                 let _ = self.on_text(text.as_str());
                 true
             }
@@ -1314,7 +1270,7 @@ impl TermSurface {
                 if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
                     log::debug!(target: "hydroterm::input", "ime cancel");
                 }
-                self.preedit = None;
+                *self.preedit.borrow_mut() = None;
                 true
             }
             _ => false,
@@ -1322,6 +1278,53 @@ impl TermSurface {
         if needs_frame {
             self.bump_frame();
         }
+    }
+}
+
+impl SurfaceShared {
+    /// `selection-clear-on-typing` (Ghostty default true): a keypress
+    /// that produced PTY bytes — or the start of an IME composition —
+    /// drops the selection highlight. `= false` keeps it (click and
+    /// Escape still clear manually).
+    pub(super) fn clear_selection_on_input(&self) {
+        if !self.app.config(|c| c.selection_clear_on_typing) {
+            return;
+        }
+        let mut term = self.session.terminal.term.lock();
+        term.selection = None;
+    }
+
+    /// Keyboard input bound for the PTY snaps the viewport back to the
+    /// live edge — the alacritty/kitty convention; `scroll-to-bottom`
+    /// without `keystroke` leaves the viewport where the user scrolled it.
+    /// Returns true when the viewport moved (needs a frame).
+    pub(super) fn snap_to_bottom_if_scrolled(&self) -> bool {
+        if !self.app.config(|c| c.scroll_bottom_keystroke) {
+            return false;
+        }
+        self.snap_viewport_to_bottom()
+    }
+
+    /// Paste-like interactions (`paste_text` — menu paste, Shift+Insert,
+    /// middle-click PRIMARY, drop, confirmed paste) snap the viewport to
+    /// the cursor under `scroll-to-cursor` — a separate gate from
+    /// `scroll-to-bottom`'s `keystroke` item, which covers key bytes only.
+    pub(super) fn snap_to_cursor_if_scrolled(&self) -> bool {
+        if !self.app.config(|c| c.scroll_to_cursor) {
+            return false;
+        }
+        self.snap_viewport_to_bottom()
+    }
+
+    /// Shared snap: scroll to the live edge if the user has scrolled
+    /// back. Returns true when the viewport moved (needs a frame).
+    pub(super) fn snap_viewport_to_bottom(&self) -> bool {
+        let mut term = self.session.terminal.term.lock();
+        if term.grid().display_offset() == 0 {
+            return false;
+        }
+        term.scroll_display(Scroll::Bottom);
+        true
     }
 
     /// IME window position: the cell under the caret, in canvas-local
@@ -1332,9 +1335,10 @@ impl TermSurface {
         if row < 0 {
             return None;
         }
-        let m = self.fonts.metrics;
-        let x = self.pad_x + col as f32 * m.cell_w;
-        let y = self.pad_y + row as f32 * m.cell_h;
+        let geo = self.geometry.get();
+        let m = geo.metrics;
+        let x = geo.pad_x + col as f32 * m.cell_w;
+        let y = geo.pad_y + row as f32 * m.cell_h;
         Some(UiRect::new(UiPoint::new(x, y), UiSize::new(2.0, m.cell_h)))
     }
 }

@@ -181,7 +181,7 @@ pub(super) struct HintState {
     pub(super) digits: String,
 }
 
-impl TermSurface {
+impl SurfaceShared {
     /// The URI under `point`: an OSC8 hyperlink first, then a
     /// plain-text URL scanned off the row. `link-url = false` gates
     /// only the detected-URL scan — `link = <regex>` patterns still
@@ -247,29 +247,33 @@ impl TermSurface {
 
     /// (col, row) the active search match should scroll to center.
     pub(super) fn search_scroll_target(&self) -> Option<i32> {
-        let search = self.search.as_ref()?;
+        let guard = self.search.borrow();
+        let search = guard.as_ref()?;
         let line = search.matches.get(search.active)?.first()?.2;
         // Target display_offset so the match sits mid-viewport.
-        Some(-line + self.lines as i32 / 2)
+        Some(-line + self.geometry.get().lines as i32 / 2)
     }
 
     /// Sync local search state with the session bindings: the WaterUI
     /// search bar owns open/close and the query text; the surface owns the
     /// match list and which match is active. Called every frame while open.
-    pub(super) fn sync_search(&mut self) {
+    pub(super) fn sync_search(&self) {
         let open = self.session.search_open.snapshot();
-        if open != self.search.is_some() {
-            self.search = open.then_some(Search {
+        if open != self.search.borrow().is_some() {
+            *self.search.borrow_mut() = open.then_some(Search {
                 query: String::new(),
                 matches: Vec::new(),
                 active: 0,
                 stamp: (0, 0, 0, 0),
             });
         }
-        let Some(s) = &self.search else { return };
         let q = self.session.search_query.snapshot().to_string();
-        if s.query != q {
-            self.search.as_mut().unwrap().query = q;
+        let stale = {
+            let guard = self.search.borrow();
+            guard.as_ref().is_some_and(|s| s.query != q)
+        };
+        if stale {
+            self.search.borrow_mut().as_mut().unwrap().query = q;
             self.run_search(true);
         }
     }
@@ -278,9 +282,12 @@ impl TermSurface {
     /// Matches are found on logical lines (soft wraps joined) and mapped
     /// back to grid cells of the grid as it is laid out NOW — the stamp
     /// makes a reflow or new output re-run the search.
-    pub(super) fn run_search(&mut self, reset_active: bool) {
+    pub(super) fn run_search(&self, reset_active: bool) {
         let generation = self.content_gen.get();
-        let Some(search) = &mut self.search else {
+        // One mutation burst: the guard drops before the `search_status`
+        // signal write below — no borrow ever spans a signal write.
+        let mut guard = self.search.borrow_mut();
+        let Some(search) = guard.as_mut() else {
             return;
         };
         let keep_active = search.active;
@@ -305,15 +312,15 @@ impl TermSurface {
         } else {
             keep_active.min(n.saturating_sub(1))
         };
-        self.session
-            .search_status
-            .set_from(if search.query.is_empty() {
-                String::new()
-            } else if n == 0 {
-                "no matches".to_string()
-            } else {
-                format!("{n} matches")
-            });
+        let status = if search.query.is_empty() {
+            String::new()
+        } else if n == 0 {
+            "no matches".to_string()
+        } else {
+            format!("{n} matches")
+        };
+        drop(guard);
+        self.session.search_status.set_from(status);
         if let Some(target) = self.search_scroll_target() {
             let cur = self.session.terminal.term.lock().grid().display_offset() as i32;
             let delta = target - cur;
@@ -331,7 +338,7 @@ impl TermSurface {
     ///
     /// Numbered spans are collected at activation time; any further input
     /// or scroll clears the mode (the grid may have moved).
-    pub(super) fn url_hints(&mut self) {
+    pub(super) fn url_hints(&self) {
         if !self.app.config(|c| c.link_url) {
             return;
         }
@@ -369,23 +376,23 @@ impl TermSurface {
             }
         }
         drop(term);
-        if spans.is_empty() {
-            self.hints = None;
+        *self.hints.borrow_mut() = if spans.is_empty() {
+            None
         } else {
-            self.hints = Some(HintState {
+            Some(HintState {
                 spans,
                 urls,
                 digits: String::new(),
-            });
-        }
+            })
+        };
     }
 
     /// Keyboard selection mode (`start_selection`): arrows/Home/End/
     /// PageUp/PageDown move the mark's end cell-wise; Enter copies and
     /// clears; Escape cancels. Any other key exits mode and falls
     /// through to normal key handling (returns false).
-    pub(super) fn keysel_key(&mut self, key: &Key) -> bool {
-        let Some((anchor, mut cur)) = self.keysel else {
+    pub(super) fn keysel_key(&self, key: &Key) -> bool {
+        let Some((anchor, mut cur)) = self.keysel.get() else {
             return false;
         };
         let mut term = self.session.terminal.term.lock();
@@ -395,14 +402,14 @@ impl TermSurface {
         match key {
             Key::Named(NamedKey::Escape) => {
                 term.selection = None;
-                self.keysel = None;
+                self.keysel.set(None);
                 return true;
             }
             Key::Named(NamedKey::Enter) => {
                 drop(term);
                 self.copy_selection();
                 self.session.terminal.term.lock().selection = None;
-                self.keysel = None;
+                self.keysel.set(None);
                 return true;
             }
             Key::Named(NamedKey::ArrowLeft) => cur.column = Column(cur.column.0.saturating_sub(1)),
@@ -430,7 +437,7 @@ impl TermSurface {
             ) => return true,
             // Any other key exits the mode and falls through.
             _ => {
-                self.keysel = None;
+                self.keysel.set(None);
                 return false;
             }
         }
@@ -444,17 +451,19 @@ impl TermSurface {
         let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
         sel.update(end, Side::Right);
         term.selection = Some(sel);
-        self.keysel = Some((anchor, cur));
+        self.keysel.set(Some((anchor, cur)));
         true
     }
 
     /// Keys while hint mode is active. Returns false when the key should
     /// fall through to normal handling (mode was cleared).
-    pub(super) fn hint_key(&mut self, key: &Key) -> bool {
+    pub(super) fn hint_key(&self, key: &Key) -> bool {
         match key {
-            Key::Named(NamedKey::Escape) => self.hints = None,
+            Key::Named(NamedKey::Escape) => *self.hints.borrow_mut() = None,
             Key::Named(NamedKey::Enter) => {
-                if let Some(h) = self.hints.take()
+                // Take in a burst so the guard drops before `open_uri`.
+                let taken = self.hints.borrow_mut().take();
+                if let Some(h) = taken
                     && let Ok(n) = h.digits.parse::<usize>()
                     && let Some(url) = h.urls.get(n.wrapping_sub(1))
                     && n >= 1
@@ -463,18 +472,18 @@ impl TermSurface {
                 }
             }
             Key::Named(NamedKey::Backspace) => {
-                if let Some(h) = &mut self.hints {
+                if let Some(h) = self.hints.borrow_mut().as_mut() {
                     h.digits.pop();
                 }
             }
             Key::Character(t) if t.chars().all(|c| c.is_ascii_digit()) => {
-                if let Some(h) = &mut self.hints {
+                if let Some(h) = self.hints.borrow_mut().as_mut() {
                     h.digits.push_str(t.as_str());
                 }
             }
             // Anything else cancels the mode and falls through.
             _ => {
-                self.hints = None;
+                *self.hints.borrow_mut() = None;
                 return false;
             }
         }
@@ -482,8 +491,8 @@ impl TermSurface {
     }
 
     /// Step the search-match cursor by `dir` (+1 next, -1 prev), wrapping.
-    pub(super) fn search_step(&mut self, dir: i32) {
-        if let Some(s) = &mut self.search
+    pub(super) fn search_step(&self, dir: i32) {
+        if let Some(s) = self.search.borrow_mut().as_mut()
             && !s.matches.is_empty()
         {
             let len = s.matches.len() as i32;
