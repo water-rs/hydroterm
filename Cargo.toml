@@ -7,27 +7,28 @@ license = "MIT OR Apache-2.0"
 description = "A modern GPU terminal emulator built on WaterUI's hydrolysis backend"
 
 [dependencies]
-waterui = { default-features = false, features = ["gpu", "snackbar"] , git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-graphics = { default-features = false , version = "0.5.1" }
-waterui-core = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-text = { features = ["font-collection"] , version = "0.5.1" }
-hydrolysis = { features = ["winit"] , version = "0.3.1" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "00fe165b8221b74bd0da21dbdd4555c418881555" }
+waterui = { default-features = false, features = ["canvas", "dialog", "form", "gpu", "hotkey", "list", "menu", "navigation", "picker", "snackbar", "stepper", "text-field", "toggle"], git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-graphics = { default-features = false, version = "0.5.1" }
+waterui-core = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-text = { features = ["font-collection"], version = "0.5.1" }
+hydrolysis = { features = ["winit"], version = "0.3.1" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "75d83c8cb6cc45d95b773512bf3232521f23ce09" }
 alacritty_terminal = "0.26.0"
-waterkit-clipboard = { version = "0.1.4" }
-waterkit-notification = "0.1.4"
-parley = { version = "0.11", default-features = false, features = ["system"] }
+waterkit-clipboard = { version = "0.3.0" }
+waterkit-deeplink = { version = "0.3.0" }
+waterkit-notification = "0.3"
+parley = { version = "0.12", default-features = false, features = ["system"] }
+naga = { default-features = false, features = ["glsl-in", "wgsl-out"] , version = "30.0.2" }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 keyboard-types = "0.8"
 async-channel = "2.5"
-# X11 global hotkey for the quick terminal (already in the tree via winit).
-x11rb = { version = "0.13", features = ["xfixes"] }
 pollster = "1.0"
 libc = "0.2"
-png = "0.17"
+png = "0.18"
 # `link = <regex>` config patterns — already in the framework lock at 1.13.
-regex = "1.11"
+regex = "1.13"
 tracing = "0.1"
-polling = "3.8.0"
+polling = "3.11"
 rustix = { version = "1.1.5", features = ["shm", "fs", "mm"] }
 
 [dev-dependencies]
@@ -37,11 +38,6 @@ tracing-subscriber = { version = "0.3.20", features = ["fmt"] }
 
 [build-dependencies]
 cfg_aliases = "0.2.2"
-
-[features]
-# The `water` CLI's dev loop links the app as a dylib against a shared
-# framework copy (`water run`/`preview` build strategy, not a capability).
-dev = ["waterui/dynamic_linking"]
 
 [profile.release]
 lto = "thin"
@@ -60,7 +56,7 @@ opt-level = 2
 
 [workspace.metadata.dylint]
 libraries = [
-  { git = "https://github.com/water-rs/lints", rev = "18163a9cc7e96eb1ad3537d858dcb0502a01b7d4" },
+  { git = "https://github.com/water-rs/lints", rev = "0e478c3771d3fc069d819402436462d52f5d8ebf" },
 ]
 
 # Framework pins — authored by `water channel dev` so every waterui crate in
@@ -68,107 +64,124 @@ libraries = [
 # The third-party forks (cherenkov family, wgpu/naga, xcb) come along so the
 # graph holds exactly one copy of each crate.
 [patch.crates-io]
-waterkit-notification = { git = "https://github.com/water-rs/waterkit", rev = "2f1e359284b7d1f06f47689fac9a4677753b586b" }
-cherenkov = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-cherenkov-cpu = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-cherenkov-gpu = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-filtrate = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-filtrate-core = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-filtrate-derive = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-glifo = { git = "https://github.com/lexoliu/vello", rev = "a01e5039c290fa869e0f6f3708e621056740f49b" }
-hydrolysis = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", rev = "00fe165b8221b74bd0da21dbdd4555c418881555" }
-naga = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-naga-types = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-suiteki = { git = "https://github.com/water-rs/suiteki", rev = "7cf17bdba0e978d388a096b1916daebdc17253b4" }
-vello = { git = "https://github.com/lexoliu/vello", rev = "76292095f408cf04b901023c2053f8d424652f06" }
-vello_common = { git = "https://github.com/lexoliu/vello", rev = "a01e5039c290fa869e0f6f3708e621056740f49b" }
-vello_hybrid = { git = "https://github.com/lexoliu/vello", rev = "a01e5039c290fa869e0f6f3708e621056740f49b" }
-vello_sparse_shaders = { git = "https://github.com/lexoliu/vello", rev = "a01e5039c290fa869e0f6f3708e621056740f49b" }
-waterkit-audio = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-build = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-camera = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-codec = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-core = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-dialog = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-fs = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-haptic = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-location = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-menu = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-permission = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-screen = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-video = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-video-container = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-video-core = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-video-player = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", rev = "c3ea2a5ad27c6e4eae2168d7e595389b570b6b33" }
-waterui = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-apple = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-assets = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-assets-core = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-assets-macros = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-assets-planner = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-backend-core = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-barcode = { git = "https://github.com/water-rs/barcode", rev = "45db548f2a39660cabd67870a883345de79ee8e8" }
-waterui-browser-cef = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-browser-wpe = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-canvas = { git = "https://github.com/water-rs/canvas", rev = "639957374ed6eac16ac410249b6ba7d9f06c3978" }
-waterui-chart = { git = "https://github.com/water-rs/chart", rev = "1062c5058f488b7edd302ee065ae3a2776847227" }
-waterui-chromium = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-cli = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-controls = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-core = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-dylib = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ffi = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ffi-generator = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-form = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-graphics = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icon = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icons-codegen = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icons-fontawesome7 = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icons-lucide = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icons-material-icon = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icons-native = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-icons-sf-symbol = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-image = { git = "https://github.com/water-rs/image", rev = "a36e16c555bd78ade9e28fad947af66a52f8f071" }
-waterui-inspector-app = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-inspector-protocol = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-internal = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-layout = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-locale = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-macros = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-map = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", rev = "1a7c3e8afe31f8e13039de2aa116c3e37bcdccb0" }
-waterui-math = { git = "https://github.com/water-rs/math", rev = "d780cf01082d6b24db12535ec6199a5dcbfc6ee5" }
-waterui-mcp = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-mcp-protocol = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-media = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-meta = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-navigation = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-particle = { git = "https://github.com/water-rs/particle", rev = "bf663af85211d1f0bcce511b94ac435efad046a6" }
-waterui-preview = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-preview-protocol = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-shape = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-svg = { git = "https://github.com/water-rs/svg", rev = "16f99e021f735d0b1b31c95552b074e953d56418" }
-waterui-testing = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-text = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ts = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ts-engine = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ts-engine-jsc = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ts-engine-quickjs = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-ts-schema = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-url = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-video = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", rev = "2772f7fe261e3a1c8b9959bb1ca76292bec3f1ea" }
-waterui-watcher-set = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-waterui-webview = { git = "https://github.com/water-rs/waterui", rev = "6d6918087d88e10e07d190064808190864036b85" }
-wgpu = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-core = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-core-deps-apple = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-core-deps-emscripten = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-core-deps-windows-linux-android = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-hal = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-wgpu-types = { git = "https://github.com/water-rs/wgpu", rev = "11e85956a78886d1a96d586f255ea9b0661da2cd" }
-xcb = { git = "https://github.com/rust-x-bindings/rust-xcb", rev = "ae3b2cd080e78173223038ccbebdc644eaf4a9ad" }
+waterkit-notification = { git = "https://github.com/water-rs/waterkit", rev = "3052847e4c8dbb45fde5ec848284a82ed57b54fc" }
+cherenkov = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+cherenkov-cpu = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+cherenkov-gpu = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+cherenkov-record = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+filtrate = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+filtrate-core = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+filtrate-derive = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+glifo = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-signed" }
+hydrolysis = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
+hydrolysis-style = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+naga = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+naga-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+nami = { git = "https://github.com/water-rs/nami", branch = "main" }
+nami-core = { git = "https://github.com/water-rs/nami", branch = "main" }
+nami-derive = { git = "https://github.com/water-rs/nami", branch = "main" }
+shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
+suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
+trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-git-checkouts" }
+vello = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_gpu = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+vello_gpu_shaders = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
+waterkit-audio = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-camera = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-codec = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-deeplink = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-dialog = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-fs = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-haptic = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-hotkey = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-location = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-menu = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-permission = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-container = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-core = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-player = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-processing = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
+waterui = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-accessibility = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-apple = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-apple-menu = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-assets = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-assets-core = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-assets-macros = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-assets-planner = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-backend-core = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
+waterui-capture = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
+waterui-chromium = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-cli = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-color = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-contract = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-controls = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-core = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-dylib = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-easing = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-form = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-frame-rate = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-git-head = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-graphics = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-icon = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-icons-codegen = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-icons-fontawesome7 = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-icons-lucide = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-icons-material-icon = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
+waterui-inspector-app = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-inspector-protocol = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-inspector-runtime = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-interaction = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-internal = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-layout = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-locale = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-locale-parser = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-macros = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-map = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
+waterui-markdown = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
+waterui-mcp = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-mcp-protocol = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-media = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-meta = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-navigation = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
+waterui-preview-protocol = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-resources = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-shape = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-structural-transition = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
+waterui-testing = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-text = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-ts = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-ts-engine = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-ts-engine-jsc = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-ts-engine-quickjs = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-ts-schema = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-url = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-video = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
+waterui-watcher-set = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-webview = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+waterui-widgets = { git = "https://github.com/water-rs/waterui", rev = "dc88671b6860a87a07b3b6a87247672389a4b8f3" }
+wgpu = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-core = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-core-deps-apple = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-core-deps-emscripten = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-core-deps-windows-linux-android = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
+wgpu-hal = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
+wgpu-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }

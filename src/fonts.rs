@@ -18,10 +18,8 @@ use parley::{
     Alignment, AlignmentOptions, FontFamily, FontFamilyName, FontStyle, FontWeight, Layout,
     LayoutContext, StyleProperty, style::GenericFamily,
 };
-use waterui_graphics::FontSource;
-use waterui_graphics::Registered;
-use waterui_graphics::cherenkov::FontId;
-use waterui_graphics::resources::RecordingResources;
+use waterui::canvas::Font;
+use waterui::log;
 use waterui_text::FontCollection;
 
 /// Parse one `font-feature` entry: `-tag` disables, `+tag`/`tag`/`tag=N`
@@ -120,11 +118,10 @@ pub struct TermFonts {
     /// (`wght=700,wdth=85`); each applies only to its own run and does
     /// not inherit.
     variations: [Option<Vec<FontVariation>>; 4],
-    /// Engine-side font registrations keyed by face identity — the blob
+    /// Semantic `Canvas` font handles keyed by face identity — the blob
     /// id AND the collection index, since faces in one font file (a
-    /// `.ttc`) share the blob. An entry registers on first use and names
-    /// itself each frame after.
-    font_regs: HashMap<(u64, u32), Registered<FontId>>,
+    /// `.ttc`) share the blob. Clones share one target registration.
+    font_regs: HashMap<(u64, u32), Font>,
     pub metrics: CellMetrics,
 }
 
@@ -137,7 +134,7 @@ impl TermFonts {
     /// lookup tries family 1, then 2, ...). Generic aliases like
     /// `monospace`/`serif` map to their generic family.
     pub fn load(collection: FontCollection, size_pt: f32, pref: &str) -> Self {
-        let (family, family_name) = collection.use_fonts(|fonts| {
+        let (family, family_name) = collection.with_parley(|fonts| {
             let mut list: Vec<FontFamilyName> = Vec::new();
             let mut primary_name: Option<String> = None;
             for name in pref.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -196,7 +193,7 @@ impl TermFonts {
                 primary_name.unwrap_or_default(),
             )
         });
-        tracing::info!(family = %family_name, "terminal primary font");
+        log::info!(family = %family_name, "terminal primary font");
 
         let mut fonts = Self {
             collection,
@@ -225,42 +222,22 @@ impl TermFonts {
         fonts
     }
 
-    /// Register `fd`'s face with the scene engine on first use and name its
-    /// `FontId` in this recording. Registering a valid parley face is an
-    /// internal invariant: the engine rejecting it panics with the face's
-    /// identity rather than silently dropping the shaped run.
-    pub fn font_id(
-        &mut self,
-        resources: &mut RecordingResources<'_>,
-        fd: &parley::FontData,
-    ) -> FontId {
+    /// Look up or construct the semantic `Canvas` [`Font`] for `fd`.
+    /// Clones share one underlying `Arc`, so every render target registers
+    /// each face once and re-registers automatically across engine rebuilds.
+    pub fn font(&mut self, fd: &parley::FontData) -> Font {
         let key = font_key(fd);
-        if let std::collections::hash_map::Entry::Vacant(e) = self.font_regs.entry(key) {
-            let source = FontSource::bytes(Arc::<[u8]>::from(fd.data.data())).with_index(fd.index);
-            match resources.font(source) {
-                Ok(registered) => {
-                    e.insert(registered);
-                }
-                Err(err) => {
-                    panic!("scene engine rejected font face {key:?}: {err}");
-                }
-            }
-        }
-        resources.name(self.font_regs.get(&key).expect("face registered above"))
-    }
-
-    /// Drop every engine-side registration: the handles are bound to the
-    /// previous engine generation, and the next `font_id` re-registers
-    /// lazily. Called by `SceneContent::rebuild_for_engine`.
-    pub fn clear_registrations(&mut self) {
-        self.font_regs.clear();
+        self.font_regs
+            .entry(key)
+            .or_insert_with(|| Font::from_bytes(Arc::<[u8]>::from(fd.data.data()), fd.index))
+            .clone()
     }
 
     /// Set `font-codepoint-map` — each entry's family resolved like
     /// `font-family`; an uninstalled name drops that entry. Re-measure
     /// since a mapped face can advance differently.
     pub fn set_codepoint_map(&mut self, entries: &[(u32, u32, String)]) {
-        self.collection.use_fonts(|fonts| {
+        self.collection.with_parley(|fonts| {
             self.codepoint_map = entries
                 .iter()
                 .filter_map(|(lo, hi, fam)| {
@@ -316,7 +293,7 @@ impl TermFonts {
         italic: &Option<String>,
         bold_italic: &Option<String>,
     ) {
-        self.collection.use_fonts(|fonts| {
+        self.collection.with_parley(|fonts| {
             let mut resolve = |pref: &Option<String>| {
                 pref.as_deref().and_then(|pref| {
                     resolve_family_name(fonts, pref).map(|name| {
@@ -407,7 +384,7 @@ impl TermFonts {
             (false, false) => &self.family,
         }
         .clone();
-        self.collection.use_fonts(|fonts| {
+        self.collection.with_parley(|fonts| {
             let mut builder = self.layout_cx.ranged_builder(fonts, text, 1.0, false);
             builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
             builder.push_default(StyleProperty::FontSize(size));
@@ -493,11 +470,11 @@ impl TermFonts {
             if m.advance > 0.0 {
                 metrics.cell_w = (m.advance / PROBE.len() as f32).ceil().max(1.0);
             }
-            let height = m.ascent + m.descent + m.leading.max(0.0);
+            let height = m.line_height;
             if height > 0.0 {
                 metrics.cell_h = height.ceil().max(1.0);
                 metrics.baseline = m.baseline.max(0.0);
-                metrics.strikeout_pos = (m.ascent * 0.32).round();
+                metrics.strikeout_pos = (m.baseline * 0.32).round();
             }
         }
         let (aw, ah) = self.cell_adjust;
@@ -634,7 +611,11 @@ mod tests {
     /// emoji font over a monochrome symbols fallback.
     #[test]
     fn family_stack_prefers_color_emoji() {
-        let fonts = TermFonts::load(FontCollection::new(parley::FontContext::new()), 13.0, "");
+        let fonts = TermFonts::load(
+            FontCollection::from_parley(parley::FontContext::new()),
+            13.0,
+            "",
+        );
         let FontFamily::List(list) = &fonts.family else {
             panic!("family is not a fallback stack");
         };
@@ -651,7 +632,11 @@ mod tests {
     /// per-scalar fallbacks.
     #[test]
     fn zwj_cluster_shapes_as_one_ligature() {
-        let mut fonts = TermFonts::load(FontCollection::new(parley::FontContext::new()), 13.0, "");
+        let mut fonts = TermFonts::load(
+            FontCollection::from_parley(parley::FontContext::new()),
+            13.0,
+            "",
+        );
         let layout = fonts.shape_run(
             "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
             false,

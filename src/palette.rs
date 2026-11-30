@@ -5,7 +5,7 @@
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
-use waterui_graphics::cherenkov::{self, Srgb, WorkingColor};
+use waterui::color::{Srgb, WorkingColor};
 
 /// A resolved color pair for one cell.
 #[derive(Debug, Clone, Copy)]
@@ -103,34 +103,28 @@ impl Palette {
         palette
     }
 
-    /// Theme plus the config's explicit overrides — `foreground` /
-    /// `background` / `cursor-color` / `selection-color` / `palette = N=#rgb`
-    /// (Ghostty naming). The theme gives every slot a default; these keys
-    /// replace exactly what they name and nothing else.
-    pub fn for_config(cfg: &crate::config::AppConfig) -> Self {
-        let mut palette = Self::from_theme(&cfg.resolve_theme());
+    /// Apply explicit config overrides (`foreground`, `background`,
+    /// `cursor-color`, `selection-foreground`, `selection-background`, and
+    /// `palette = N=#rgb`) on top of a resolved theme palette.
+    pub fn apply_overrides(&mut self, cfg: &crate::config::AppConfig) {
         if let Some(c) = cfg.foreground {
-            palette.foreground = c;
+            self.foreground = c;
         }
         if let Some(c) = cfg.background {
-            palette.background = c;
+            self.background = c;
         }
-        // `cursor-color` — a direct color lands on the palette slot;
-        // `cell-foreground`/`cell-background` are draw-time specs and
-        // leave the slot at its theme default (the draw resolves them).
         if let Some(crate::config::CellColor::Rgb(c)) = cfg.cursor_color {
-            palette.cursor = c;
+            self.cursor = c;
         }
         if let Some(c) = cfg.selection_color {
-            palette.selection_fg = Some(c);
+            self.selection_fg = Some(c);
         }
         if let Some(c) = cfg.selection_background {
-            palette.selection_bg = Some(c);
+            self.selection_bg = Some(c);
         }
         for (i, c) in &cfg.palette_overrides {
-            palette.indexed[*i as usize] = *c;
+            self.indexed[*i as usize] = *c;
         }
-        palette
     }
 
     /// Static lookup by index (for `ColorRequest` replies): 0-255 indexed,
@@ -273,24 +267,14 @@ impl Palette {
 
 /// Convert a terminal `Rgb` to a working color.
 pub fn working(rgb: Rgb) -> WorkingColor {
-    cherenkov::Color::<Srgb>::new([
-        rgb.r as f32 / 255.0,
-        rgb.g as f32 / 255.0,
-        rgb.b as f32 / 255.0,
-        1.0,
-    ])
-    .to_working()
+    Srgb::new_u8(rgb.r, rgb.g, rgb.b).resolve()
 }
 
 /// Convert with alpha.
 pub fn working_alpha(rgb: Rgb, a: f32) -> WorkingColor {
-    cherenkov::Color::<Srgb>::new([
-        rgb.r as f32 / 255.0,
-        rgb.g as f32 / 255.0,
-        rgb.b as f32 / 255.0,
-        a,
-    ])
-    .to_working()
+    let mut color = Srgb::new_u8(rgb.r, rgb.g, rgb.b).resolve();
+    color.components[3] = a;
+    color
 }
 
 // ---------------------------------------------------------------------------

@@ -7,6 +7,8 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::{Config, Term, cell::Cell};
 use alacritty_terminal::vte::ansi::Processor;
 
+use waterui::log;
+
 struct Sz(usize, usize);
 impl Dimensions for Sz {
     fn total_lines(&self) -> usize {
@@ -30,12 +32,14 @@ fn dump(term: &Term<VoidListener>, cols: usize) {
                 [alacritty_terminal::index::Column(c)];
             s.push(if cell.c == '\0' { ' ' } else { cell.c });
         }
-        println!("{l:3}|{}|", s.trim_end());
+        log::info!("{l:3}|{}|", s.trim_end());
     }
     let cur = &grid.cursor;
-    println!(
+    log::info!(
         "cursor: line={} col={} pending_wrap={}",
-        cur.point.line, cur.point.column, cur.input_needs_wrap
+        cur.point.line,
+        cur.point.column,
+        cur.input_needs_wrap
     );
 }
 
@@ -54,7 +58,7 @@ fn main() {
     }
     feed(&mut term, &mut p, pre.as_bytes());
     feed(&mut term, &mut p, prompt.as_bytes());
-    println!("=== 48 cols (start) ===");
+    log::info!("=== 48 cols (start) ===");
     dump(&term, 48);
 
     // Real bytes captured from bash 5.1 SIGWINCH redraws (pty capture).
@@ -71,12 +75,12 @@ fn main() {
             for col in 0..cols {
                 grid[Line(cursor)][Column(col)] = template.clone();
             }
-            println!("  [cleared cursor row {cursor}]");
+            log::info!("  [cleared cursor row {cursor}]");
         }
-        println!("=== after resize to {cols} (no redraw yet) ===");
+        log::info!("=== after resize to {cols} (no redraw yet) ===");
         dump(&term, cols);
         feed(&mut term, &mut p, bytes);
-        println!("=== after bash redraw at {cols} ===");
+        log::info!("=== after bash redraw at {cols} ===");
         dump(&term, cols);
     }
 }
