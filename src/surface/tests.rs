@@ -138,8 +138,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
-use waterui::canvas::CanvasView;
-use waterui::graphics::backend::SceneResources;
+use waterui::graphics::backend::{CanvasSession, CanvasView, SceneFrame, SceneResources};
 use waterui::log::subscriber::DefaultGuard;
 use waterui::log::subscriber::set_default;
 
@@ -245,30 +244,49 @@ fn cursor_click_seq_emits_arrows() {
     assert!(cursor_click_seq(0).is_empty());
 }
 
-fn mount_canvas_view(canvas: Canvas) -> CanvasView {
-    use waterui::{AnyView, Environment, View};
-    use waterui_core::Native;
-    let env = Environment::new();
-    AnyView::new(canvas.body(&env).body(&env))
-        .downcast::<Native<CanvasView>>()
-        .expect("Canvas lowers to Native<CanvasView>")
-        .into_inner()
+struct MountedCanvas {
+    view: CanvasView,
+    session: CanvasSession,
 }
 
-fn record_canvas_frame(view: &mut CanvasView, resources: &SceneResources, width: f32, height: f32) {
-    use waterui::graphics::backend::draw::{Content, LayoutSize};
+fn mount_canvas_view(canvas: Canvas) -> MountedCanvas {
+    use waterui::{Environment, View};
+    let env = Environment::new();
+    let boxed: Box<dyn std::any::Any> = Box::new(canvas.body(&env));
+    let view = *boxed
+        .downcast::<CanvasView>()
+        .expect("Canvas lowers to CanvasView");
+    MountedCanvas {
+        view,
+        session: CanvasSession::new(),
+    }
+}
+
+fn record_canvas_frame(
+    canvas: &mut MountedCanvas,
+    resources: &SceneResources,
+    width: f32,
+    height: f32,
+) {
+    use waterui::graphics::backend::draw::{Content, Instant, LayoutSize};
     // First pass applies layout box (`size`); second pass records any stale
     // `Cx::scope` region triggered by the box change and publishes statuses.
     for _ in 0..2 {
+        let frame = SceneFrame {
+            width,
+            height,
+            time: Instant::now(),
+        };
         let _content = Content::record(&LayoutSize::new(), |recorder| {
-            let mut res = resources.recording();
-            let _ = view.build_scene(recorder, &mut res, width, height);
+            let _ = canvas
+                .view
+                .record(&mut canvas.session, recorder, resources, frame);
         });
     }
 }
 
-/// `CanvasView::rebuild_for_engine` must seamlessly re-register the
-/// semantic `background-image` `ImageSource` across engine swaps.
+/// Binding a [`CanvasSession`] to a replacement engine's resources must
+/// seamlessly re-register the semantic `background-image` `ImageSource`.
 #[test]
 fn rebuild_for_engine_re_registers_background_image() {
     use crate::app::Instance;
@@ -316,7 +334,6 @@ fn rebuild_for_engine_re_registers_background_image() {
     record_canvas_frame(&mut view, &res1, 100.0, 100.0);
     assert!(bg_cache.borrow().1.is_some());
 
-    view.rebuild_for_engine();
     let res2 = make_resources();
     record_canvas_frame(&mut view, &res2, 100.0, 100.0);
     let cache = bg_cache.borrow();
@@ -510,7 +527,7 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
         SurfaceInputEvent::TextInput(Str::from("a")),
         SurfaceInputEvent::Focus(false),
     ] {
-        view.input(&event);
+        view.view.input(&event);
     }
 
     // A normal frame still completes afterwards.
