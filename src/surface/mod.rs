@@ -52,7 +52,6 @@ use waterui::snackbar::Snackbar;
 use waterui::task::spawn_local;
 use waterui::window::{UserAttention, WindowState};
 use waterui::{Binding, Signal, Str, binding};
-use waterui_text::FontCollection;
 
 use crate::app::{AppState, Session};
 use crate::config::{MouseShiftCapture, SeqPress, SeqProbe};
@@ -446,13 +445,13 @@ impl Drop for WakeState {
 }
 
 impl TermSurface {
-    /// Scene content for one session — the host's shared font collection is
-    /// resolved once here, per pane.
+    /// Scene content for one session — the process-shared terminal font
+    /// context is resolved once here, per pane.
     pub fn new(
         session: Rc<Session>,
         app: AppState,
         palette: Rc<RefCell<Palette>>,
-        fonts: FontCollection,
+        fonts: Rc<RefCell<parley::FontContext>>,
     ) -> Self {
         let font_size = session.font_size.snapshot();
         let family_pref = session.font_family.snapshot().to_string();

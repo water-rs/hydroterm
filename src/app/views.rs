@@ -3,7 +3,7 @@ use waterui_core::handler::ViewBuilder;
 
 /// One terminal pane: the `SceneView` running `TermSurface` plus the
 /// search bar sibling above it. A `View` impl (not free-standing view code)
-/// because the shared `FontCollection` lives in the environment — grabbing it
+/// because the process-shared terminal font context lives on the instance — grabbing it
 /// in `body` is what math/chart do, and it lets a pane that outlives a
 /// subtree rebuild keep its single font context.
 pub(super) struct PaneLeaf {
@@ -16,9 +16,8 @@ pub(super) struct PaneLeaf {
 }
 
 impl View for PaneLeaf {
-    fn body(self, env: &Environment) -> impl View {
+    fn body(self, _env: &Environment) -> impl View {
         let menu_enabled = self.session.context_menu_enabled.clone();
-        let env = env.clone();
         // `right-click-action = context-menu` — the pane's `.context_menu`
         // item list collapses to empty while the program reports mouse
         // input (a secondary click is program input under DECSET
@@ -120,13 +119,12 @@ impl View for PaneLeaf {
             let shader_cfg = self.state.shader_cfg.clone();
             let surf_session = self.session.clone();
             let surf_state = self.state.clone();
-            let surf_env = env.clone();
             let surface = watch(shader_cfg, move |(shader_paths, shader_anim)| {
                 let term_surface = TermSurface::new(
                     surf_session.clone(),
                     surf_state.clone(),
                     surf_state.palette.clone(),
-                    FontCollection::from_env(&surf_env),
+                    surf_state.instance.terminal_font_cx.clone(),
                 );
                 let (canvas, hover_cursor, install_wake) = term_surface.into_canvas();
                 let canvas = canvas

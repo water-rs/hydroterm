@@ -213,7 +213,7 @@ fn last_tab_close_closes_window() {
         id: 1,
         title: binding(Str::from("")),
         tree: binding(SplitNode::Leaf(1)),
-        focused: binding(1),
+        focused: binding(1_u64),
         zoomed: Binding::default(),
         activity: binding(false),
         title_override: Binding::default(),
