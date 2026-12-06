@@ -138,9 +138,9 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
-use waterui::graphics::backend::{CanvasSession, CanvasView, SceneFrame, SceneResources};
 use waterui::log::subscriber::DefaultGuard;
 use waterui::log::subscriber::set_default;
+use waterui_graphics::backend::{CanvasSession, CanvasView, SceneFrame, SceneResources};
 
 #[derive(Clone, Copy)]
 struct Sz(usize, usize);
@@ -268,15 +268,11 @@ fn record_canvas_frame(
     width: f32,
     height: f32,
 ) {
-    use waterui::graphics::backend::draw::{Content, Instant, LayoutSize};
+    use waterui_graphics::backend::draw::{Content, Instant, LayoutSize};
     // First pass applies layout box (`size`); second pass records any stale
     // `Cx::scope` region triggered by the box change and publishes statuses.
     for _ in 0..2 {
-        let frame = SceneFrame {
-            width,
-            height,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(width, height, 1.0, Instant::now());
         let _content = Content::record(&LayoutSize::new(), |recorder| {
             let _ = canvas
                 .view
@@ -292,9 +288,9 @@ fn rebuild_for_engine_re_registers_background_image() {
     use crate::app::Instance;
     use std::collections::HashSet;
     use std::sync::mpsc::channel;
-    use waterui::graphics::backend::SceneResources;
-    use waterui::graphics::backend::cherenkov::testing::{Null, NullConfig};
-    use waterui::graphics::backend::cherenkov::{Engine, ImageLimits};
+    use waterui_graphics::backend::SceneResources;
+    use waterui_graphics::backend::cherenkov::testing::{Null, NullConfig};
+    use waterui_graphics::backend::cherenkov::{Engine, ImageLimits};
 
     const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x06\x00\x00\x00r\xb6\r$\x00\x00\x00\x15IDATx\x9cc\xf8\xef\xd0\xf0\x1f\x84\x19\x1a\xfe;\xfc\x07a\x00a\xcc\n\xf9\xaf\xad\xee\xea\x00\x00\x00\x00IEND\xaeB`\x82";
 
@@ -311,7 +307,7 @@ fn rebuild_for_engine_re_registers_background_image() {
         session,
         app,
         Rc::new(RefCell::new(Palette::default())),
-        FontCollection::from_parley(parley::FontContext::new()),
+        Rc::new(RefCell::new(parley::FontContext::new())),
     );
     let bg_cache = Rc::clone(&surface.bg_img);
     let (canvas, _, _) = surface.into_canvas();
@@ -356,9 +352,9 @@ fn limited_fixtures() -> LimitedFixtures {
     use crate::app::Instance;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex, mpsc::channel};
-    use waterui::graphics::backend::SceneResources;
-    use waterui::graphics::backend::cherenkov::testing::{Null, NullConfig};
-    use waterui::graphics::backend::cherenkov::{Engine, ImageLimits};
+    use waterui_graphics::backend::SceneResources;
+    use waterui_graphics::backend::cherenkov::testing::{Null, NullConfig};
+    use waterui_graphics::backend::cherenkov::{Engine, ImageLimits};
 
     struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for LogSink {
@@ -420,7 +416,7 @@ fn bg_image_too_large_surfaces_config_error() {
         fx.session,
         fx.app,
         Rc::new(RefCell::new(Palette::default())),
-        FontCollection::from_parley(parley::FontContext::new()),
+        Rc::new(RefCell::new(parley::FontContext::new())),
     );
     let bg_cache = Rc::clone(&surface.bg_img);
     let (canvas, _, _) = surface.into_canvas();
@@ -467,7 +463,7 @@ fn kitty_image_too_large_drops_placement() {
         fx.session.clone(),
         fx.app,
         Rc::new(RefCell::new(Palette::default())),
-        FontCollection::from_parley(parley::FontContext::new()),
+        Rc::new(RefCell::new(parley::FontContext::new())),
     );
     let (canvas, _, _) = surface.into_canvas();
     let mut view = mount_canvas_view(canvas);
@@ -500,7 +496,7 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
         fx.session,
         fx.app,
         Rc::new(RefCell::new(Palette::default())),
-        FontCollection::from_parley(parley::FontContext::new()),
+        Rc::new(RefCell::new(parley::FontContext::new())),
     );
     let (canvas, _, _) = surface.into_canvas();
     let mut view = mount_canvas_view(canvas);

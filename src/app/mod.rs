@@ -27,7 +27,7 @@ use waterui::layout::frame::Frame;
 use waterui::layout::{Point, Rect, Size};
 use waterui::log;
 use waterui::prelude::*;
-use waterui::reactive::collection::{SignalCollection, StateList};
+use waterui::reactive::collection::{BindingList, SignalCollection};
 use waterui::reactive::impl_constant;
 use waterui::reactive::zip::zip;
 use waterui::shape::{RoundedRectangle, ShapeExt};
@@ -46,7 +46,6 @@ use waterui::window::{
     WindowLevel, WindowManager, WindowState, WindowStyle,
 };
 use waterui::{Binding, Signal, binding};
-use waterui_text::FontCollection;
 use waterui_text::font::{Body, Font};
 
 use crate::config::{AppConfig, ConfigWatcher, WindowColorspace};
@@ -91,7 +90,7 @@ pub struct AppShared {
     /// Tabs in display order; `selected` holds the active tab's id.
     /// A reactive collection so `ForEach` keeps each tab's view alive
     /// across membership changes — no subtree rebuild, no focus loss.
-    pub(super) tabs: StateList<PaneTab>,
+    pub(super) tabs: BindingList<PaneTab>,
     /// session id → owning tab id.
     pub(super) session_tab: Arc<Mutex<HashMap<u64, u64>>>,
     /// Selected tab id.
@@ -260,6 +259,8 @@ pub struct Instance {
     pub(super) windows: RefCell<Vec<std::rc::Weak<AppShared>>>,
     pub(super) quit_cancel: RefCell<Option<Rc<Cell<bool>>>>,
     pub(super) any_window_shown: std::cell::Cell<bool>,
+    /// The process's terminal shaping context, shared by every window and pane.
+    pub(super) terminal_font_cx: Rc<RefCell<parley::FontContext>>,
     /// Typed multi-window manager connected to `App::window(channel)`.
     pub(super) window_manager: WindowManager<WindowContent<AppWindowRoot>>,
     /// Application `Quit` handle installed by the runner.
@@ -285,6 +286,7 @@ impl Instance {
             windows: RefCell::new(Vec::new()),
             quit_cancel: RefCell::new(None),
             any_window_shown: std::cell::Cell::new(false),
+            terminal_font_cx: Rc::new(RefCell::new(parley::FontContext::new())),
             window_manager,
             quit_handle: RefCell::new(None),
             system_scheme: binding(ColorScheme::Dark),
@@ -553,10 +555,10 @@ impl AppState {
         let state = Self {
             shared: Rc::new(AppShared {
                 sessions: Rc::new(RefCell::new(Vec::new())),
-                tabs: StateList::new(),
+                tabs: BindingList::new(),
                 session_tab: Arc::new(Mutex::new(HashMap::new())),
-                selected: binding(0),
-                tab_count: binding(0),
+                selected: binding(0_u64),
+                tab_count: binding(0_usize),
                 tab_bar_min: binding(watcher.config.tab_bar_min_tabs),
                 tab_bar_forced: Binding::default(),
                 last_tab_id: Rc::new(std::cell::Cell::new(0)),
@@ -622,7 +624,7 @@ impl AppState {
                 palette_scroll: ScrollController::new(0),
                 settings_open: binding(false),
                 set_font: binding(13),
-                set_theme: binding(0),
+                set_theme: binding(0_usize),
                 set_blink: binding(true),
                 quick_state: quick_binding,
                 quick_frame,

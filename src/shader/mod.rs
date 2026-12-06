@@ -14,11 +14,11 @@ use std::time::Instant;
 use alacritty_terminal::vte::ansi::Rgb;
 use waterui::AnyView;
 use waterui::View;
-use waterui::graphics::backend::filtrate::{SHADER_EFFECT_MAX_PARAMS, ShaderEffect};
 use waterui::layout::Rect as UiRect;
 use waterui::log;
 use waterui::prelude::*;
 use waterui::reactive::{Binding, Computed, binding};
+use waterui_graphics::backend::filtrate::{SHADER_EFFECT_MAX_PARAMS, ShaderEffect};
 
 use crate::config::CustomShaderAnimation;
 use waterui::graphics::WithEffect;

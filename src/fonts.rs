@@ -2,13 +2,14 @@
 //! probe layout, per-run shaping with fontique's automatic fallback, and the
 //! faux-bold / faux-italic synthesis parley reports back per run.
 //!
-//! The family's `parley::FontContext` is the host's own — installed into the
-//! environment at startup and shared through `FontCollection` — so a pane
-//! never enumerates system fonts for itself, and the shaped glyph runs hand
-//! back parley font data the scene registers as Cherenkov fonts by face
+//! The family's `parley::FontContext` belongs to the process's `Instance`,
+//! so a pane never enumerates system fonts for itself, and the shaped glyph
+//! runs hand back parley font data the scene registers as Cherenkov fonts by face
 //! identity (blob id plus collection index).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use parley::fontique::Synthesis;
@@ -20,7 +21,6 @@ use parley::{
 };
 use waterui::canvas::Font;
 use waterui::log;
-use waterui_text::FontCollection;
 
 /// Parse one `font-feature` entry: `-tag` disables, `+tag`/`tag`/`tag=N`
 /// sets the value; tags are 4-byte OpenType feature tags.
@@ -83,7 +83,7 @@ pub struct CellMetrics {
 /// collection handle, a reusable parley `LayoutContext`, and the resolved
 /// primary family.
 pub struct TermFonts {
-    collection: FontCollection,
+    font_cx: Rc<RefCell<parley::FontContext>>,
     layout_cx: LayoutContext<[u8; 4]>,
     /// The primary monospace family as a parley `FontFamily` — a named family
     /// when one of the preferences is installed, generic monospace otherwise.
@@ -126,15 +126,23 @@ pub struct TermFonts {
 }
 
 impl TermFonts {
-    /// Resolve the primary family in `collection` and measure the cell.
+    fn with_font_cx<R>(
+        font_cx: &Rc<RefCell<parley::FontContext>>,
+        f: impl FnOnce(&mut parley::FontContext) -> R,
+    ) -> R {
+        f(&mut font_cx.borrow_mut())
+    }
+
+    /// Resolve the primary family in the shared terminal font context and measure the cell.
     /// `pref` is the configured `font-family` chain: a comma-joined list
     /// where each entry names an installed family, a generic alias, or is
     /// skipped if unresolvable — every resolvable entry joins the ordered
     /// fallback list (Ghostty repeated `font-family` semantics: glyph
     /// lookup tries family 1, then 2, ...). Generic aliases like
     /// `monospace`/`serif` map to their generic family.
-    pub fn load(collection: FontCollection, size_pt: f32, pref: &str) -> Self {
-        let (family, family_name) = collection.with_parley(|fonts| {
+    pub fn load(font_cx: Rc<RefCell<parley::FontContext>>, size_pt: f32, pref: &str) -> Self {
+        let (family, family_name) = {
+            let fonts = &mut font_cx.borrow_mut();
             let mut list: Vec<FontFamilyName> = Vec::new();
             let mut primary_name: Option<String> = None;
             for name in pref.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -192,11 +200,11 @@ impl TermFonts {
                 FontFamily::List(std::borrow::Cow::Owned(list)),
                 primary_name.unwrap_or_default(),
             )
-        });
+        };
         log::info!(family = %family_name, "terminal primary font");
 
         let mut fonts = Self {
-            collection,
+            font_cx,
             layout_cx: LayoutContext::new(),
             family,
             family_bold: None,
@@ -237,7 +245,8 @@ impl TermFonts {
     /// `font-family`; an uninstalled name drops that entry. Re-measure
     /// since a mapped face can advance differently.
     pub fn set_codepoint_map(&mut self, entries: &[(u32, u32, String)]) {
-        self.collection.with_parley(|fonts| {
+        let font_cx = self.font_cx.clone();
+        Self::with_font_cx(&font_cx, |fonts| {
             self.codepoint_map = entries
                 .iter()
                 .filter_map(|(lo, hi, fam)| {
@@ -293,7 +302,8 @@ impl TermFonts {
         italic: &Option<String>,
         bold_italic: &Option<String>,
     ) {
-        self.collection.with_parley(|fonts| {
+        let font_cx = self.font_cx.clone();
+        Self::with_font_cx(&font_cx, |fonts| {
             let mut resolve = |pref: &Option<String>| {
                 pref.as_deref().and_then(|pref| {
                     resolve_family_name(fonts, pref).map(|name| {
@@ -333,7 +343,7 @@ impl TermFonts {
     /// Re-resolve the primary family after `font-family` changed (hot
     /// reload): re-run the preference cascade and re-measure the cell.
     pub fn reload_family(&mut self, pref: &str) {
-        let fresh = Self::load(self.collection.clone(), self.size_px, pref);
+        let fresh = Self::load(self.font_cx.clone(), self.size_px, pref);
         self.family = fresh.family;
         self.metrics = self.probe_metrics();
     }
@@ -384,7 +394,8 @@ impl TermFonts {
             (false, false) => &self.family,
         }
         .clone();
-        self.collection.with_parley(|fonts| {
+        let font_cx = self.font_cx.clone();
+        Self::with_font_cx(&font_cx, |fonts| {
             let mut builder = self.layout_cx.ranged_builder(fonts, text, 1.0, false);
             builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
             builder.push_default(StyleProperty::FontSize(size));
@@ -611,11 +622,7 @@ mod tests {
     /// emoji font over a monochrome symbols fallback.
     #[test]
     fn family_stack_prefers_color_emoji() {
-        let fonts = TermFonts::load(
-            FontCollection::from_parley(parley::FontContext::new()),
-            13.0,
-            "",
-        );
+        let fonts = TermFonts::load(Rc::new(RefCell::new(parley::FontContext::new())), 13.0, "");
         let FontFamily::List(list) = &fonts.family else {
             panic!("family is not a fallback stack");
         };
@@ -632,11 +639,8 @@ mod tests {
     /// per-scalar fallbacks.
     #[test]
     fn zwj_cluster_shapes_as_one_ligature() {
-        let mut fonts = TermFonts::load(
-            FontCollection::from_parley(parley::FontContext::new()),
-            13.0,
-            "",
-        );
+        let mut fonts =
+            TermFonts::load(Rc::new(RefCell::new(parley::FontContext::new())), 13.0, "");
         let layout = fonts.shape_run(
             "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
             false,
