@@ -67,8 +67,6 @@ libraries = [
 # one copy of each crate.
 [patch.crates-io]
 waterkit-notification = { git = "https://github.com/water-rs/waterkit", rev = "3052847e4c8dbb45fde5ec848284a82ed57b54fc" }
-waterui-animation = { git = "https://github.com/water-rs/waterui", branch = "main" }
-waterui-signal = { git = "https://github.com/water-rs/waterui", branch = "main" }
 cherenkov = { git = "https://github.com/water-rs/waterui", branch = "main" }
 cherenkov-cpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
 cherenkov-gpu = { git = "https://github.com/water-rs/waterui", branch = "main" }
@@ -110,6 +108,7 @@ waterkit-video-processing = { git = "https://github.com/water-rs/waterkit", bran
 waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterui = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-accessibility = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-animation = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-apple = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-apple-menu = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-assets = { git = "https://github.com/water-rs/waterui", branch = "main" }
@@ -119,6 +118,7 @@ waterui-assets-planner = { git = "https://github.com/water-rs/waterui", branch =
 waterui-backend-core = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
 waterui-capture = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-catalog = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
 waterui-chromium = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-cli = { git = "https://github.com/water-rs/waterui", branch = "main" }
@@ -160,6 +160,7 @@ waterui-particle = { git = "https://github.com/water-rs/particle", branch = "mai
 waterui-preview-protocol = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-resources = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-shape = { git = "https://github.com/water-rs/waterui", branch = "main" }
+waterui-signal = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-structural-transition = { git = "https://github.com/water-rs/waterui", branch = "main" }
 waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
 waterui-testing = { git = "https://github.com/water-rs/waterui", branch = "main" }
