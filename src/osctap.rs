@@ -123,11 +123,6 @@ impl OscScanner {
         !self.pending.is_empty()
     }
 
-    /// Count of staged bytes not yet emitted.
-    pub fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
     /// Emit the next pending segment into `out`; returns the byte count and
     /// the events to dispatch — attached to the segment that completes a
     /// tapped string, when the parser has consumed everything before it.

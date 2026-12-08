@@ -39,13 +39,10 @@ use polling::{Event as PollingEvent, Events, PollMode, Poller};
 use crate::osctap::{OscScanner, ShellRedraw, TapEvent};
 use waterui::log::debug;
 
-/// Max bytes staged in the scanner before the reader force-locks the term
-/// rather than keep buffering — same bound the upstream loop uses
-/// (`event_loop::READ_BUFFER_SIZE`, which is crate-private).
-const READ_BUFFER_SIZE: usize = 0x10_0000;
-
 /// Max bytes parsed while holding the term lock — the upstream
-/// `MAX_LOCKED_READ`.
+/// `MAX_LOCKED_READ`. Exiting the read at this bound can leave bytes
+/// staged in the scanner after the fd drained; the event loop re-enters
+/// `pty_read` for them without waiting for fd readability.
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
 
 /// Token the `Pty` registers its read/write fd under
@@ -1907,16 +1904,19 @@ impl IoLoop {
             while self.pty.reader().scanner.has_pending() {
                 let term = match &mut terminal {
                     Some(term) => term,
-                    None => terminal.insert(match self.term.try_lock_unfair() {
-                        // Past the buffered-bytes bound, block for the lock
-                        // instead of letting the queue grow (the fair lease
-                        // we hold makes the wait bounded).
-                        None if self.pty.reader().scanner.pending_len() >= READ_BUFFER_SIZE => {
-                            self.term.lock_unfair()
-                        }
-                        None => break 'fill,
-                        Some(term) => term,
-                    }),
+                    // Block for the lock rather than abandon the staged
+                    // bytes: they were consumed from the fd already, so no
+                    // fd readability will ever re-enter this loop for
+                    // them — a small output (a paste echo) left here would
+                    // strand until unrelated input arrived (#74). The
+                    // lease held above bounds the wait to the current
+                    // holder's critical section: no new fair lock can be
+                    // acquired while it lives, so the holder is the only
+                    // critical section ahead of us, and none of those
+                    // waits on this thread. (Upstream's try-lock retry is
+                    // a spin for the same wait; blocking is that latency
+                    // without the burned core.)
+                    None => terminal.insert(self.term.lock_unfair()),
                 };
 
                 let t = Instant::now();
@@ -2051,11 +2051,23 @@ impl IoLoop {
             let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
 
             'event_loop: loop {
+                // Bytes staged in the scanner but not yet parsed no longer
+                // sit in the fd, so they produce no readability event: a
+                // read quantum (MAX_LOCKED_READ) can end mid-stream after
+                // the fd drained, and fd readiness for those bytes never
+                // comes. They must neither let the loop sleep nor be read
+                // as a synchronized-update timeout.
+                let scanner_pending = self.pty.reader().scanner.has_pending();
+
                 // Wakeup the loop when a synchronized update timeout hits.
                 let handler: &ansi::StdSyncHandler = parser.sync_timeout();
-                let timeout = handler
-                    .sync_timeout()
-                    .map(|st| st.saturating_duration_since(Instant::now()));
+                let timeout = if scanner_pending {
+                    Some(std::time::Duration::ZERO)
+                } else {
+                    handler
+                        .sync_timeout()
+                        .map(|st| st.saturating_duration_since(Instant::now()))
+                };
 
                 events.clear();
                 if let Err(err) = self.poll.wait(&mut events, timeout) {
@@ -2068,8 +2080,11 @@ impl IoLoop {
                     }
                 }
 
-                // Handle synchronized update timeout.
-                if events.is_empty() && self.rx.peek().is_none() {
+                // Handle synchronized update timeout — which a
+                // scanner-pending wakeup is not: those bytes are still
+                // flowing through the parser, so the program has not
+                // abandoned its synchronized update.
+                if events.is_empty() && self.rx.peek().is_none() && !scanner_pending {
                     parser.stop_sync(&mut *self.term.lock());
                     self.proxy.send_event(Event::Wakeup);
                     continue;
@@ -2079,6 +2094,12 @@ impl IoLoop {
                 if !self.drain_recv_channel(&mut state) {
                     break;
                 }
+
+                // Staged bytes drive the read exactly like fd readability.
+                // One read per iteration either way, so the channel and
+                // PTY writes stay serviced between quanta.
+                let mut readable = scanner_pending;
+                let mut writable = false;
 
                 for event in events.iter() {
                     match event.key {
@@ -2100,32 +2121,32 @@ impl IoLoop {
                                 // Don't try to do I/O on a dead PTY.
                                 continue;
                             }
-
-                            if event.readable
-                                && let Err(err) = self.pty_read(&mut parser, &mut seg)
-                            {
-                                // On Linux, a `read` on the master side of a PTY can
-                                // fail with `EIO` if the client side hangs up. In
-                                // that case, just loop back round for the inevitable
-                                // `Exited` event.
-                                #[cfg(target_os = "linux")]
-                                if err.raw_os_error() == Some(libc::EIO) {
-                                    continue;
-                                }
-
-                                tracing::error!("pty read error: {err}");
-                                break 'event_loop;
-                            }
-
-                            if event.writable
-                                && let Err(err) = self.pty_write(&mut state)
-                            {
-                                tracing::error!("pty write error: {err}");
-                                break 'event_loop;
-                            }
+                            readable |= event.readable;
+                            writable |= event.writable;
                         }
                         _ => (),
                     }
+                }
+
+                if readable && let Err(err) = self.pty_read(&mut parser, &mut seg) {
+                    // On Linux, a `read` on the master side of a PTY can
+                    // fail with `EIO` if the client side hangs up. In that
+                    // case, just loop back round for the inevitable
+                    // `Exited` event — skipping the write, which would
+                    // only fail the same way.
+                    let dead_slave =
+                        cfg!(target_os = "linux") && err.raw_os_error() == Some(libc::EIO);
+                    if dead_slave {
+                        writable = false;
+                    } else {
+                        tracing::error!("pty read error: {err}");
+                        break 'event_loop;
+                    }
+                }
+
+                if writable && let Err(err) = self.pty_write(&mut state) {
+                    tracing::error!("pty write error: {err}");
+                    break 'event_loop;
                 }
 
                 // Register write interest if necessary.
@@ -2912,5 +2933,153 @@ mod tests {
         let text = row_text(&term, 0);
         assert!(text.starts_with("\u{1F600}.\u{1F601}."), "{text:?}");
         assert_eq!(term.grid().cursor.point.column.0, 4);
+    }
+
+    /// Regression test for water-rs/hydroterm#74: output the io thread
+    /// staged into the scanner while the render side held the term lock
+    /// must still be processed once the lock releases — the bytes no
+    /// longer sit in the PTY fd, so no poll event would ever re-trigger
+    /// the loop (a paste echo stranded this way stayed invisible until
+    /// unrelated input arrived). The hold covers the whole staging
+    /// window, so the defective interleaving is guaranteed: the io
+    /// thread cannot acquire the lock while it lasts.
+    #[test]
+    fn echo_staged_behind_render_lock_is_not_stranded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let terminal = Terminal::spawn(
+            Config::default(),
+            80,
+            24,
+            (9, 18),
+            SpawnOpts {
+                cwd: None,
+                shell: Some(Shell::new("/bin/cat".to_owned(), Vec::new())),
+                term_name: "xterm-256color",
+                env_extra: &[],
+                shell_integration: crate::config::ShellIntegration::Detect,
+                shell_features: ShellFeatures {
+                    cursor: true,
+                    sudo: true,
+                    title: true,
+                },
+            },
+        )
+        .unwrap();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_count = wakes.clone();
+        let _epoch = terminal.proxy.set_wake(move || {
+            wake_count.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Hold the term lock exactly as the render pass does across a
+        // frame, and produce the echo inside the hold. The input carries
+        // no newline on purpose: the line discipline echoes it at once
+        // but `cat` never reads a complete line, so this echo is the
+        // ONLY output the session ever produces — once it is staged the
+        // fd is drained for good and nothing can re-trigger the loop.
+        // (A trailing newline would add cat's own output as a second
+        // burst; those bytes would sit in the fd and rescue the stranded
+        // echo through level-triggered readability, masking the defect.)
+        {
+            let guard = terminal.term.lock();
+            terminal.write(b"strand-marker".to_vec());
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let staged: String = (0..24)
+                .map(|i| row_text(&guard, i))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !staged.contains("strand-marker"),
+                "output processed while the lock was held — the test did not exercise the race:\n{staged}"
+            );
+        }
+        let before = wakes.load(Ordering::SeqCst);
+
+        // After the release the echo must land with no further input: on
+        // the defective loop it stays in the scanner forever, the fd
+        // already drained, so nothing re-wakes the io thread.
+        let deadline = Instant::now() + std::time::Duration::from_millis(2000);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            {
+                let t = terminal.term.lock();
+                text = (0..24)
+                    .map(|i| row_text(&t, i))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            if text.contains("strand-marker") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            text.contains("strand-marker"),
+            "staged echo stranded — never processed without further input:\n{text}"
+        );
+        assert!(
+            wakes.load(Ordering::SeqCst) > before,
+            "no wakeup produced for the staged echo"
+        );
+    }
+
+    /// A burst far past the read quantum (`MAX_LOCKED_READ`) must be
+    /// parsed to its end in bounded time: each quantum exit re-enters
+    /// the read — by fd readability or, for bytes already staged in the
+    /// scanner, by the scanner-driven trigger — without unrelated input.
+    #[test]
+    fn bulk_output_past_read_quantum_completes() {
+        let terminal = Terminal::spawn(
+            Config::default(),
+            80,
+            24,
+            (9, 18),
+            SpawnOpts {
+                cwd: None,
+                shell: Some(Shell::new(
+                    "/bin/sh".to_owned(),
+                    vec![
+                        "-c".to_owned(),
+                        "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 200000; sleep 30".to_owned(),
+                    ],
+                )),
+                term_name: "xterm-256color",
+                env_extra: &[],
+                shell_integration: crate::config::ShellIntegration::Detect,
+                shell_features: ShellFeatures {
+                    cursor: true,
+                    sudo: true,
+                    title: true,
+                },
+            },
+        )
+        .unwrap();
+
+        // 200000 bytes of `x\n` pairs scroll the 80x24 grid full: when the
+        // burst is fully processed every screen row is x cells.
+        let deadline = Instant::now() + std::time::Duration::from_millis(3000);
+        let mut count = 0;
+        while Instant::now() < deadline {
+            {
+                let t = terminal.term.lock();
+                count = (0..24)
+                    .map(|i| row_text(&t, i))
+                    .collect::<String>()
+                    .chars()
+                    .filter(|&c| c == 'x')
+                    .count();
+            }
+            if count >= 80 * 20 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        terminal.shutdown();
+        assert!(
+            count >= 80 * 20,
+            "bulk burst incomplete — only {count} x cells reached the grid"
+        );
     }
 }
