@@ -162,25 +162,21 @@ fn blink_phase_follows_the_half_period_cadence() {
 }
 
 #[test]
-fn blink_schedule_waits_for_a_phase_transition() {
-    let epoch = Instant::now();
-    let schedule = blink_schedule_at(epoch, epoch);
-    assert!(schedule.needs_clock());
-    assert!(!schedule.needs_frame(epoch + Duration::from_millis(529)));
-    assert!(schedule.needs_frame(epoch + Duration::from_millis(530)));
-}
-
-#[test]
-fn blink_schedule_ticks_only_at_phase_transitions() {
+fn blink_deadlines_hit_every_phase_transition() {
     let epoch = Instant::now();
     let mut schedule = blink_schedule_at(epoch, epoch);
     let frame = Duration::from_millis(16);
-    let mut ticks = 0;
+    let mut deadlines = Vec::new();
 
+    // Walking the re-arm chain: each deadline lands exactly on the next
+    // phase transition, and re-arming from the frame rendered there yields
+    // the transition after — never an intermediate pulse.
     for step in 1..=187 {
         let now = epoch + frame * step;
-        if schedule.needs_frame(now) {
-            ticks += 1;
+        if let Some(deadline) = schedule.next_frame_deadline(now)
+            && deadline <= now
+        {
+            deadlines.push(now);
             let blink = schedule
                 .blink
                 .expect("the blink-only fixture has a blink schedule");
@@ -194,30 +190,47 @@ fn blink_schedule_ticks_only_at_phase_transitions() {
         }
     }
 
-    // 187 sixteen-millisecond clock pulses cover 2992 ms. The transitions at
-    // 530, 1060, 1590, 2120 and 2650 ms are the only blink-driven frames.
-    assert_eq!(ticks, 5);
+    // 187 sixteen-millisecond re-arm probes cover 2992 ms. The transitions
+    // at 530, 1060, 1590, 2120 and 2650 ms are the only blink-driven frames:
+    // the first probe at or past each transition is the frame that lands.
+    assert_eq!(deadlines.len(), 5, "{deadlines:?}");
 }
 
 #[test]
-fn continuous_animation_still_ticks_every_frame() {
+fn continuous_animation_arms_every_frame() {
     let epoch = Instant::now();
     let blink_only = blink_schedule_at(epoch, epoch);
     let schedule = FrameSchedule {
         continuous_animation: true,
         ..blink_only
     };
-    assert!(schedule.needs_frame(epoch));
-    assert!(schedule.needs_frame(epoch + Duration::from_millis(16)));
-    assert!(schedule.needs_frame(epoch + Duration::from_millis(529)));
+    let now = epoch + Duration::from_millis(100);
+    assert_eq!(
+        schedule.next_frame_deadline(now),
+        Some(now + CONTINUOUS_FRAME),
+        "one continuous frame out is sooner than the blink transition 430 ms away"
+    );
 }
 
 #[test]
-fn idle_schedule_never_ticks() {
+fn idle_schedule_arms_nothing() {
     let epoch = Instant::now();
-    assert!(!FrameSchedule::IDLE.needs_clock());
-    assert!(!FrameSchedule::IDLE.needs_frame(epoch));
-    assert!(!FrameSchedule::IDLE.needs_frame(epoch + Duration::from_secs(10)));
+    assert_eq!(
+        FrameSchedule {
+            continuous_animation: false,
+            blink: None
+        }
+        .next_frame_deadline(epoch),
+        None
+    );
+    assert_eq!(
+        FrameSchedule {
+            continuous_animation: false,
+            blink: None
+        }
+        .next_frame_deadline(epoch + Duration::from_secs(10)),
+        None
+    );
 }
 
 // -- logical-line model ---------------------------------------------------
@@ -708,4 +721,85 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
 
     // A normal frame still completes afterwards.
     record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
+}
+
+// -- blink frame-timer scheduling ---------------------------------------
+
+/// The blink deadline after rendering phase `p` is the instant phase `p + 1`
+/// begins: `epoch + (p + 1) * BLINK_HALF`.
+#[test]
+fn blink_deadline_is_the_next_phase_transition() {
+    let epoch = Instant::now();
+    let schedule = FrameSchedule {
+        continuous_animation: false,
+        blink: Some(BlinkSchedule {
+            epoch,
+            rendered_phase: 0,
+        }),
+    };
+    assert_eq!(
+        schedule.next_frame_deadline(epoch),
+        Some(epoch + BLINK_HALF)
+    );
+    let later = FrameSchedule {
+        continuous_animation: false,
+        blink: Some(BlinkSchedule {
+            epoch,
+            rendered_phase: 3,
+        }),
+    };
+    assert_eq!(
+        later.next_frame_deadline(epoch),
+        Some(epoch + BLINK_HALF * 4)
+    );
+}
+
+/// Continuous animation drives frames at the display-ish cadence; combined
+/// with blink the earlier deadline wins; an idle schedule asks for nothing.
+#[test]
+fn frame_deadline_combines_blink_and_continuous_animation() {
+    let epoch = Instant::now();
+    let now = epoch + Duration::from_millis(100);
+    let continuous = FrameSchedule {
+        continuous_animation: true,
+        blink: Some(BlinkSchedule {
+            epoch,
+            rendered_phase: 0,
+        }),
+    };
+    assert_eq!(
+        continuous.next_frame_deadline(now),
+        Some(now + CONTINUOUS_FRAME),
+        "the continuous frame is sooner than the 430 ms-away blink transition"
+    );
+    assert_eq!(
+        FrameSchedule {
+            continuous_animation: false,
+            blink: None
+        }
+        .next_frame_deadline(now),
+        None
+    );
+}
+
+/// A deadline already past fires immediately — a render delayed beyond its
+/// phase transition re-renders as soon as the executor can.
+#[test]
+fn blink_deadline_in_the_past_is_immediate() {
+    let epoch = Instant::now();
+    let schedule = FrameSchedule {
+        continuous_animation: false,
+        blink: Some(BlinkSchedule {
+            epoch,
+            rendered_phase: 0,
+        }),
+    };
+    let past = epoch + BLINK_HALF + Duration::from_millis(10);
+    let deadline = schedule
+        .next_frame_deadline(past)
+        .expect("blink always carries a deadline");
+    assert!(
+        deadline <= past,
+        "the transition instant already passed: {deadline:?} <= {past:?}"
+    );
 }
