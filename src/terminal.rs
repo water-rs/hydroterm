@@ -26,7 +26,7 @@ use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Op
 /// Absolute-row span of a command's output: `(C-mark row, Option<D-mark
 /// row>)` — `None` end while the command is still running.
 type OutputSpan = Option<(i64, Option<i64>)>;
-use alacritty_terminal::grid::{Grid, GridCell};
+use alacritty_terminal::grid::GridCell;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{
@@ -700,8 +700,14 @@ pub(crate) fn sniff_ms() -> u128 {
 /// Does any cell on `line` still carry [`PROMPT_MARK`]? A rewrite or erase
 /// resets the cell's flags, so a rewritten row drops its mark — correct:
 /// the mark belongs to the write, like the reference's row kind.
-pub(crate) fn row_has_mark(grid: &Grid<Cell>, cols: usize, line: i32) -> bool {
-    (0..cols).any(|c| grid[Line(line)][Column(c)].flags.contains(PROMPT_MARK))
+#[cfg(test)]
+fn row_has_mark(grid: &alacritty_terminal::grid::Grid<Cell>, cols: usize, line: i32) -> bool {
+    (0..cols).any(|c| cell_has_prompt_mark(&grid[Line(line)][Column(c)]))
+}
+
+/// Does this cell carry the semantic prompt mark?
+pub(crate) fn cell_has_prompt_mark(cell: &Cell) -> bool {
+    cell.flags.contains(PROMPT_MARK)
 }
 
 /// Clear the prompt region after a resize-reflow so the shell's SIGWINCH

@@ -477,6 +477,10 @@ struct LimitedFixtures {
 }
 
 fn limited_fixtures() -> LimitedFixtures {
+    limited_fixtures_command(None)
+}
+
+fn limited_fixtures_command(command: Option<Vec<String>>) -> LimitedFixtures {
     use crate::app::Instance;
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex, mpsc::channel};
@@ -495,7 +499,7 @@ fn limited_fixtures() -> LimitedFixtures {
         }
     }
 
-    let app = AppState::new(None, None, Instance::new());
+    let app = AppState::new(None, command, Instance::new());
     let session = app
         .focused_session()
         .expect("AppState::new spawns the first tab's session");
@@ -656,6 +660,130 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
 
     // A normal frame still completes afterwards.
     record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
+}
+
+/// Regression test for water-rs/hydroterm#78: a sustained output flood must
+/// not let canvas recording hold the terminal lock across color resolution
+/// and shaping. The canvas is pumped directly through the production
+/// recording path while a real PTY writes continuously. An independent probe
+/// measures how long the real terminal lock stays unavailable and watches the
+/// persistent mode bit enabled after the shell reads test input, so neither
+/// measurement is quantized by the frame loop itself.
+#[test]
+fn output_flood_keeps_frames_and_input_responsive() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use waterui_graphics::backend::draw::Instant as FrameInstant;
+
+    // Mixed CJK text forces real script/font fallback shaping, and the
+    // alternating SGR runs prevent the row from collapsing into one trivial
+    // monochrome run. Repetition is still expensive: hydroterm deliberately
+    // shapes every painted row rather than caching terminal text. That makes
+    // this a worst-case render-critical-section stressor; the regression
+    // oracle is lock availability rather than pretending the shaping itself
+    // is free under either architecture.
+    let flood_line = "中文漢字日本語カナ한국어😀e\u{301}".repeat(2);
+    let command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "(while :; do printf '\\033[1;31m%s\\033[3;32m%s\\033[0m\\n' '{flood_line}' '{flood_line}'; done) & while IFS= read -r line; do case \"$line\" in *flood-input-marker*) printf '\\033[?2004h'; exit;; esac; done"
+        ),
+    ];
+    let fx = limited_fixtures_command(Some(command));
+    let session = fx.session.clone();
+    let surface = TermSurface::new(
+        session.clone(),
+        fx.app.clone(),
+        Rc::new(RefCell::new(Palette::default())),
+        crate::fonts::test_font_collection(),
+    );
+    let frame_tick = surface.frame_tick.clone();
+    let (canvas, _, _) = surface.into_canvas();
+    let mut view = mount_canvas_view(canvas);
+
+    // The first frame spawns the deferred PTY at the real grid size.
+    record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
+
+    let stop_probe = std::sync::Arc::new(AtomicBool::new(false));
+    let probe_report =
+        std::sync::Arc::new(std::sync::Mutex::new((Duration::ZERO, None::<Duration>)));
+    let input_written = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let probe = {
+        let terminal = std::sync::Arc::clone(&session.terminal.term);
+        let stop = std::sync::Arc::clone(&stop_probe);
+        let report = std::sync::Arc::clone(&probe_report);
+        let input_written = std::sync::Arc::clone(&input_written);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let wait_started = Instant::now();
+                let term = terminal.lock();
+                let lock_wait = wait_started.elapsed();
+                let wrote = *input_written.lock().unwrap();
+                let latency = wrote.and_then(|wrote| {
+                    term.mode()
+                        .contains(TermMode::BRACKETED_PASTE)
+                        .then(|| wrote.elapsed())
+                });
+                drop(term);
+
+                let mut report = report.lock().unwrap();
+                report.0 = report.0.max(lock_wait);
+                if report.1.is_none() {
+                    report.1 = latency;
+                }
+                drop(report);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+
+    let run_for = Duration::from_millis(1500);
+    let lock_deadline = Duration::from_millis(25);
+    let input_deadline = Duration::from_millis(1000);
+    // Let the flood reach the grid and pay one-time font fallback discovery
+    // before measurement. The regression under test is steady-state lock
+    // ownership, not the first-use cost of enumerating fallback fonts.
+    std::thread::sleep(Duration::from_millis(100));
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    present_canvas_frame(&mut view, &fx.resources, 800.0, 600.0, FrameInstant::now());
+
+    // The write is independent of frame progress: a frozen render loop must
+    // not be able to prevent the input probe from starting.
+    *input_written.lock().unwrap() = Some(Instant::now());
+    session.terminal.write(b"flood-input-marker\n".to_vec());
+
+    let mut frames = 0_u32;
+    let mut max_frame_gap = Duration::ZERO;
+    let started = Instant::now();
+
+    while started.elapsed() < run_for {
+        frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+        let frame_started = Instant::now();
+        present_canvas_frame(&mut view, &fx.resources, 800.0, 600.0, FrameInstant::now());
+        max_frame_gap = max_frame_gap.max(frame_started.elapsed());
+        frames += 1;
+    }
+
+    stop_probe.store(true, Ordering::Relaxed);
+    probe.join().expect("terminal-lock probe panicked");
+    let (max_lock_wait, input_latency) = *probe_report.lock().unwrap();
+    session.terminal.shutdown();
+    eprintln!(
+        "flood regression: {frames} frames, max frame gap {max_frame_gap:?}, max terminal-lock wait {max_lock_wait:?}, input latency {input_latency:?}"
+    );
+    assert!(frames >= 3, "too few frames were recorded: {frames}");
+    assert!(
+        max_lock_wait < lock_deadline,
+        "terminal lock stayed unavailable for {max_lock_wait:?} during the output flood"
+    );
+    let latency = input_latency.expect("input never reached the shell during the output flood");
+    assert!(
+        latency < input_deadline,
+        "input took {latency:?} during the output flood"
+    );
+    // The frame gap is reported rather than asserted: it includes viewport-
+    // bounded shaping cost in both architectures, whereas the regression is
+    // that the old architecture performs that work while owning the terminal.
 }
 
 // -- framework clock scheduling -------------------------------------------

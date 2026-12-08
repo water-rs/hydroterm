@@ -1331,15 +1331,13 @@ impl SurfaceShared {
     /// IME window position: the cell under the caret, in canvas-local
     /// logical points.
     pub fn ime_caret_rect(&self) -> Option<UiRect> {
-        let term = self.session.terminal.term.lock();
-        let CursorInfo { row, col, .. } = cursor_info(&term);
-        if row < 0 {
+        let geo = self.geometry.get();
+        if geo.cursor_row < 0 {
             return None;
         }
-        let geo = self.geometry.get();
         let m = geo.metrics;
-        let x = geo.pad_x + col as f32 * m.cell_w;
-        let y = geo.pad_y + row as f32 * m.cell_h;
+        let x = geo.pad_x + geo.cursor_col as f32 * m.cell_w;
+        let y = geo.pad_y + geo.cursor_row as f32 * m.cell_h;
         Some(UiRect::new(UiPoint::new(x, y), UiSize::new(2.0, m.cell_h)))
     }
 }

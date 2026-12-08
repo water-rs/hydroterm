@@ -69,7 +69,7 @@ use crate::keys::{FileSink, TermAction, action_chord, key_release_bytes, key_to_
 use crate::mouse::{self, CellPos, MouseAction};
 use crate::osctap::TapEvent;
 use crate::palette::Palette;
-use crate::scene::{self, CursorInfo, DrawContext, HintSpan, PADDING, ScrollInfo, cursor_info};
+use crate::scene::{self, DrawContext, HintSpan, PADDING, ScrollInfo};
 use crate::terminal::TermEvent;
 
 /// Blink half-period for the cursor.
@@ -279,6 +279,10 @@ pub(in crate::surface) struct Geometry {
     pub(in crate::surface) pad_x: f32,
     pub(in crate::surface) pad_y: f32,
     pub(in crate::surface) metrics: crate::fonts::CellMetrics,
+    /// Frame-aligned cursor cell in viewport coordinates; negative row means
+    /// the cursor is outside the visible viewport.
+    pub(in crate::surface) cursor_row: i32,
+    pub(in crate::surface) cursor_col: usize,
 }
 
 /// Everything the canvas closures share, cloned into each of them: cheap
@@ -617,6 +621,8 @@ impl TermSurface {
                 pad_x: self.pad_x,
                 pad_y: self.pad_y,
                 metrics: self.fonts.metrics,
+                cursor_row: -1,
+                cursor_col: 0,
             })),
             focused: Rc::new(Cell::new(self.focused)),
             preedit: Rc::new(RefCell::new(self.preedit)),
@@ -1392,12 +1398,15 @@ impl DrawState {
                 }
             }
         }
+        let prior = self.geometry.get();
         self.geometry.set(Geometry {
             cols: self.cols,
             lines: self.lines,
             pad_x: self.pad_x,
             pad_y: self.pad_y,
             metrics: self.fonts.metrics,
+            cursor_row: prior.cursor_row,
+            cursor_col: prior.cursor_col,
         });
     }
 
@@ -1463,93 +1472,66 @@ impl DrawState {
 
     /// Record the terminal's drawing into the canvas's `Cx`, using the
     /// already sampled blink visibility for this frame.
-    pub(super) fn build(&mut self, cx: &mut Cx, width: f32, height: f32, blink_on: bool) {
-        // `scroll-to-bottom = output` — new program output while
-        // scrolled snaps the viewport to the live edge before the
-        // frame's grid read (Ghostty; the reference documents the
-        // `output` item but has not wired it).
-        let output_gen = self.sh.content_gen.get();
-        if output_gen != self.last_output_gen {
-            self.last_output_gen = output_gen;
-            if self.sh.app.config(|c| c.scroll_bottom_output) {
-                self.snap_viewport_to_bottom();
-            }
+    pub(super) fn build(
+        &mut self,
+        cx: &mut Cx,
+        width: f32,
+        height: f32,
+        blink_on: bool,
+        snapshot: &scene::TermSnapshot,
+    ) {
+        // The surface's mouse-reporting flag follows the snapshot's mode
+        // so the context menu yields to DECSET 1000/1002/1006 programs.
+        // `toggle_mouse_reporting`: while suppressed, the context
+        // menu and local pointer behavior come back (the program
+        // still holds its modes; we simply stop forwarding).
+        let reporting = snapshot.mode.intersects(TermMode::MOUSE_MODE)
+            && !self.sh.session.mouse_reporting_off.get();
+        // `inspector`: re-report the cursor cell's attributes on
+        // every rendered frame — the chip follows edits and cursor
+        // moves with no separate refresh path.
+        if self.sh.session.inspector_open.snapshot() {
+            let cell = &snapshot.cursor_cell;
+            let color = |c: &AnsiColor| match c {
+                AnsiColor::Spec(rgb) => {
+                    format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)
+                }
+                AnsiColor::Indexed(i) => format!("idx {i}"),
+                AnsiColor::Named(n) => format!("{n:?}"),
+            };
+            // Internal bits (PROMPT_MARK) are hidden — the chip
+            // reports only the upstream flag vocabulary.
+            let visible = cell.flags.intersection(Flags::all());
+            let flags = if visible.is_empty() {
+                "none".to_string()
+            } else {
+                let flags = format!("{visible:?}");
+                flags
+                    .strip_prefix("Flags(")
+                    .and_then(|f| f.strip_suffix(')'))
+                    .unwrap_or(&flags)
+                    .to_string()
+            };
+            let link = cell
+                .hyperlink()
+                .map(|h| h.uri().to_string())
+                .unwrap_or_else(|| "none".into());
+            self.sh.session.inspector_label.set_from(format!(
+                "U+{:04X} '{}'  fg {}  bg {}  flags {flags}  link {link}",
+                cell.c as u32,
+                cell.c,
+                color(&cell.fg),
+                color(&cell.bg),
+            ));
         }
-        {
-            // Grid fingerprint for the frame — the open search re-runs
-            // when reflow (resize/font zoom) or new output moved its
-            // matches. The surface's mouse-reporting flag follows the
-            // same grid state so the context menu yields to DECSET
-            // 1000/1002/1006 programs.
-            let term = self.sh.session.terminal.term.lock();
-            let grid = term.grid();
-            let stamp = (
-                grid.columns(),
-                grid.history_size(),
-                grid.screen_lines(),
-                self.sh.content_gen.get(),
-            );
-            // `toggle_mouse_reporting`: while suppressed, the context
-            // menu and local pointer behavior come back (the program
-            // still holds its modes; we simply stop forwarding).
-            let reporting = term.mode().intersects(TermMode::MOUSE_MODE)
-                && !self.sh.session.mouse_reporting_off.get();
-            // `inspector`: re-report the cursor cell's attributes on
-            // every rendered frame — the chip follows edits and cursor
-            // moves with no separate refresh path.
-            if self.sh.session.inspector_open.snapshot() {
-                let cell = &grid[grid.cursor.point];
-                let color = |c: &AnsiColor| match c {
-                    AnsiColor::Spec(rgb) => {
-                        format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b)
-                    }
-                    AnsiColor::Indexed(i) => format!("idx {i}"),
-                    AnsiColor::Named(n) => format!("{n:?}"),
-                };
-                // Internal bits (PROMPT_MARK) are hidden — the chip
-                // reports only the upstream flag vocabulary.
-                let visible = cell.flags.intersection(Flags::all());
-                let flags = if visible.is_empty() {
-                    "none".to_string()
-                } else {
-                    let flags = format!("{visible:?}");
-                    flags
-                        .strip_prefix("Flags(")
-                        .and_then(|f| f.strip_suffix(')'))
-                        .unwrap_or(&flags)
-                        .to_string()
-                };
-                let link = cell
-                    .hyperlink()
-                    .map(|h| h.uri().to_string())
-                    .unwrap_or_else(|| "none".into());
-                self.sh.session.inspector_label.set_from(format!(
-                    "U+{:04X} '{}'  fg {}  bg {}  flags {flags}  link {link}",
-                    cell.c as u32,
-                    cell.c,
-                    color(&cell.fg),
-                    color(&cell.bg),
-                ));
-            }
-            drop(term);
-            if self.sh.session.mouse_reporting.snapshot() != reporting {
-                self.sh.session.mouse_reporting.set(reporting);
-            }
-            if self
-                .sh
-                .search
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.stamp != stamp)
-            {
-                self.run_search(false);
-            }
+        if self.sh.session.mouse_reporting.snapshot() != reporting {
+            self.sh.session.mouse_reporting.set(reporting);
         }
         let search_guard = self.sh.search.borrow();
         let matches_view: Vec<(usize, usize, usize)> = search_guard
             .as_ref()
             .map(|s| {
-                let offset = self.sh.session.terminal.term.lock().grid().display_offset() as i32;
+                let offset = snapshot.display_offset as i32;
                 s.matches
                     .iter()
                     .flatten()
@@ -1562,7 +1544,7 @@ impl DrawState {
             .as_ref()
             .and_then(|s| s.matches.get(s.active))
             .map(|segs| {
-                let offset = self.sh.session.terminal.term.lock().grid().display_offset() as i32;
+                let offset = snapshot.display_offset as i32;
                 segs.iter()
                     .map(|&(c0, c1, line)| (c0, c1, (line + offset) as usize))
                     .filter(|&(_, _, r)| r < self.lines as usize)
@@ -1572,12 +1554,10 @@ impl DrawState {
         drop(search_guard);
         let preedit = self.sh.preedit.borrow().clone();
 
-        let term = self.sh.session.terminal.term.lock();
-        let grid = term.grid();
         let scroll = ScrollInfo {
-            display_offset: grid.display_offset(),
-            history_size: grid.history_size(),
-            screen_lines: grid.screen_lines(),
+            display_offset: snapshot.display_offset,
+            history_size: snapshot.history_size,
+            screen_lines: snapshot.screen_lines,
         };
         let palette = self.sh.palette.borrow();
         let bell_alpha = bell_flash_alpha(self.bell_at, Instant::now());
@@ -1752,7 +1732,7 @@ impl DrawState {
             );
         };
         let images = self.sh.session.kitty.borrow();
-        let (_, cursor_uniform) = scene::draw_term(cx, &term, &mut ctx, &mut |r| {
+        let (_, cursor_uniform) = scene::draw_term(cx, snapshot, &mut ctx, &mut |r| {
             for img in images.images.iter().filter(|i| i.z < 0) {
                 draw_img(r, img);
             }
@@ -1813,30 +1793,70 @@ impl DrawState {
         self.sync_search();
         self.sync_fonts();
         self.sync_size(width, height);
-        if std::env::var_os("HYDRO_SNIFF").is_some() {
+
+        // `scroll-to-bottom = output` — new program output while scrolled
+        // snaps the viewport to the live edge before the frame's snapshot
+        // (Ghostty; the reference documents the `output` item but has not
+        // wired it). After capture the render is immutable for this frame.
+        let output_gen = self.sh.content_gen.get();
+        if output_gen != self.last_output_gen {
+            self.last_output_gen = output_gen;
+            if self.sh.app.config(|c| c.scroll_bottom_output) {
+                self.snap_viewport_to_bottom();
+            }
+        }
+
+        // The one render-critical terminal acquisition: copy the complete
+        // frame state, then release the terminal before search overlays,
+        // color resolution, shaping, canvas recording, or accessibility
+        // publication do any work.
+        let mut snapshot = {
             let term = self.session.terminal.term.lock();
-            let g = term.grid();
+            scene::TermSnapshot::capture(&term)
+        };
+        let stamp = (
+            snapshot.columns,
+            snapshot.history_size,
+            snapshot.screen_lines,
+            self.sh.content_gen.get(),
+        );
+        if self
+            .sh
+            .search
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.stamp != stamp)
+        {
+            drop(snapshot);
+            self.run_search(false);
+            snapshot = {
+                let term = self.session.terminal.term.lock();
+                scene::TermSnapshot::capture(&term)
+            };
+        }
+        let mut geometry = self.geometry.get();
+        geometry.cursor_row = snapshot.cursor.point.line.0 + snapshot.display_offset as i32;
+        geometry.cursor_col = snapshot.cursor.point.column.0;
+        self.geometry.set(geometry);
+
+        if std::env::var_os("HYDRO_SNIFF").is_some() {
             let mut rows = String::new();
-            for i in 0..g.screen_lines() {
-                let mut s = String::new();
-                for c in 0..g.columns() {
-                    s.push(
-                        g[alacritty_terminal::index::Line(i as i32)]
-                            [alacritty_terminal::index::Column(c)]
-                        .c,
-                    );
+            for row in &snapshot.rows {
+                let mut line = String::new();
+                for cell in row {
+                    line.push(cell.c);
                 }
                 rows.push('|');
-                rows.push_str(s.trim_end());
+                rows.push_str(line.trim_end());
                 rows.push('|');
             }
             log::debug!(
                 target: "hydroterm::sniff",
                 ms = crate::terminal::sniff_ms(),
                 session = self.session.id,
-                off = g.display_offset(),
-                hist = g.history_size(),
-                cur = ?g.cursor.point,
+                off = snapshot.display_offset,
+                hist = snapshot.history_size,
+                cur = ?snapshot.cursor.point,
                 rows = %rows,
                 "grid"
             );
@@ -1846,7 +1866,7 @@ impl DrawState {
         let cursor_blinking = self
             .app
             .config(|c| c.cursor_blink)
-            .unwrap_or_else(|| self.session.terminal.term.lock().cursor_style().blinking);
+            .unwrap_or(snapshot.cursor_style.blinking);
         let bell_live = self
             .bell_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs_f32(BELL_FLASH_SECS));
@@ -1860,8 +1880,8 @@ impl DrawState {
         }
 
         let blink_phase = blink_phase(blink_elapsed);
-        self.build(cx, width, height, blink_on_phase(blink_phase));
-        self.sync_a11y_value();
+        self.build(cx, width, height, blink_on_phase(blink_phase), &snapshot);
+        self.sync_a11y_value(&snapshot);
 
         if self.input_stats {
             let keys = self.stat_keys.take();
@@ -1882,22 +1902,11 @@ impl DrawState {
         }
     }
 
-    pub(super) fn sync_a11y_value(&self) {
-        let next = self.accessibility_value_text().map(Str::from);
+    pub(super) fn sync_a11y_value(&self, snapshot: &scene::TermSnapshot) {
+        let next = Some(Str::from(snapshot.accessibility_value.clone()));
         if self.a11y_value.snapshot() != next {
             self.a11y_value.set(next);
         }
-    }
-
-    pub(super) fn accessibility_value_text(&self) -> Option<String> {
-        let term = self.session.terminal.term.lock();
-        let grid = term.grid();
-        let bottom = grid.screen_lines() as i32 - 1;
-        let start = bottom.saturating_sub(5).max(-(grid.history_size() as i32));
-        Some(term.bounds_to_string(
-            Point::new(Line(start), Column(0)),
-            Point::new(Line(bottom), grid.last_column()),
-        ))
     }
 }
 
