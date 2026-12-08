@@ -132,6 +132,94 @@ fn bell_flash_holds_then_clears() {
     assert_eq!(bell_flash_alpha(None, t0), 0.0);
 }
 
+fn blink_schedule_at(epoch: Instant, rendered_at: Instant) -> FrameSchedule {
+    FrameSchedule {
+        continuous_animation: false,
+        blink: Some(BlinkSchedule {
+            epoch,
+            rendered_phase: blink_phase_at(epoch, rendered_at),
+        }),
+    }
+}
+
+#[test]
+fn blink_phase_follows_the_half_period_cadence() {
+    let epoch = Instant::now();
+    assert_eq!(blink_phase_at(epoch, epoch), 0);
+    assert!(blink_on_phase(0));
+    assert_eq!(blink_phase_at(epoch, epoch + Duration::from_millis(529)), 0);
+    assert_eq!(blink_phase_at(epoch, epoch + Duration::from_millis(530)), 1);
+    assert!(!blink_on_phase(1));
+    assert_eq!(
+        blink_phase_at(epoch, epoch + Duration::from_millis(1059)),
+        1
+    );
+    assert_eq!(
+        blink_phase_at(epoch, epoch + Duration::from_millis(1060)),
+        2
+    );
+    assert!(blink_on_phase(2));
+}
+
+#[test]
+fn blink_schedule_waits_for_a_phase_transition() {
+    let epoch = Instant::now();
+    let schedule = blink_schedule_at(epoch, epoch);
+    assert!(schedule.needs_clock());
+    assert!(!schedule.needs_frame(epoch + Duration::from_millis(529)));
+    assert!(schedule.needs_frame(epoch + Duration::from_millis(530)));
+}
+
+#[test]
+fn blink_schedule_ticks_only_at_phase_transitions() {
+    let epoch = Instant::now();
+    let mut schedule = blink_schedule_at(epoch, epoch);
+    let frame = Duration::from_millis(16);
+    let mut ticks = 0;
+
+    for step in 1..=187 {
+        let now = epoch + frame * step;
+        if schedule.needs_frame(now) {
+            ticks += 1;
+            let blink = schedule
+                .blink
+                .expect("the blink-only fixture has a blink schedule");
+            schedule = FrameSchedule {
+                blink: Some(BlinkSchedule {
+                    rendered_phase: blink_phase_at(blink.epoch, now),
+                    ..blink
+                }),
+                ..schedule
+            };
+        }
+    }
+
+    // 187 sixteen-millisecond clock pulses cover 2992 ms. The transitions at
+    // 530, 1060, 1590, 2120 and 2650 ms are the only blink-driven frames.
+    assert_eq!(ticks, 5);
+}
+
+#[test]
+fn continuous_animation_still_ticks_every_frame() {
+    let epoch = Instant::now();
+    let blink_only = blink_schedule_at(epoch, epoch);
+    let schedule = FrameSchedule {
+        continuous_animation: true,
+        ..blink_only
+    };
+    assert!(schedule.needs_frame(epoch));
+    assert!(schedule.needs_frame(epoch + Duration::from_millis(16)));
+    assert!(schedule.needs_frame(epoch + Duration::from_millis(529)));
+}
+
+#[test]
+fn idle_schedule_never_ticks() {
+    let epoch = Instant::now();
+    assert!(!FrameSchedule::IDLE.needs_clock());
+    assert!(!FrameSchedule::IDLE.needs_frame(epoch));
+    assert!(!FrameSchedule::IDLE.needs_frame(epoch + Duration::from_secs(10)));
+}
+
 // -- logical-line model ---------------------------------------------------
 
 use alacritty_terminal::event::VoidListener;
