@@ -46,6 +46,7 @@ use waterui::window::{
     WindowLevel, WindowManager, WindowState, WindowStyle,
 };
 use waterui::{Binding, Signal, binding};
+use waterui_text::FontCollection;
 use waterui_text::font::{Body, Font};
 
 use crate::config::{AppConfig, ConfigWatcher, WindowColorspace};
@@ -259,8 +260,6 @@ pub struct Instance {
     pub(super) windows: RefCell<Vec<std::rc::Weak<AppShared>>>,
     pub(super) quit_cancel: RefCell<Option<Rc<Cell<bool>>>>,
     pub(super) any_window_shown: std::cell::Cell<bool>,
-    /// The process's terminal shaping context, shared by every window and pane.
-    pub(super) terminal_font_cx: Rc<RefCell<parley::FontContext>>,
     /// Typed multi-window manager connected to `App::window(channel)`.
     pub(super) window_manager: WindowManager<WindowContent<AppWindowRoot>>,
     /// Application `Quit` handle installed by the runner.
@@ -286,7 +285,6 @@ impl Instance {
             windows: RefCell::new(Vec::new()),
             quit_cancel: RefCell::new(None),
             any_window_shown: std::cell::Cell::new(false),
-            terminal_font_cx: Rc::new(RefCell::new(parley::FontContext::new())),
             window_manager,
             quit_handle: RefCell::new(None),
             system_scheme: binding(ColorScheme::Dark),

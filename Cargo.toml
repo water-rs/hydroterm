@@ -17,7 +17,6 @@ alacritty_terminal = "0.26.0"
 waterkit-clipboard = { version = "0.3.0" }
 waterkit-deeplink = { version = "0.3.0" }
 waterkit-notification = "0.3"
-parley = { version = "0.12", default-features = false, features = ["system"] }
 naga = { default-features = false, features = ["glsl-in", "wgsl-out"] , version = "30.0.2" }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 keyboard-types = "0.8"

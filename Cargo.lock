@@ -1778,7 +1778,6 @@ dependencies = [
  "keyboard-types",
  "libc",
  "naga",
- "parley",
  "png",
  "polling",
  "pollster",

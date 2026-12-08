@@ -402,7 +402,7 @@ fn surface_input_fixture() -> InputFixture {
         session.clone(),
         app.clone(),
         Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(parley::FontContext::new())),
+        crate::fonts::test_font_collection(),
     );
     let (canvas, _, _) = surface.into_canvas();
     InputFixture {
@@ -500,7 +500,7 @@ fn rebuild_for_engine_re_registers_background_image() {
         session,
         app,
         Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(parley::FontContext::new())),
+        crate::fonts::test_font_collection(),
     );
     let bg_cache = Rc::clone(&surface.bg_img);
     let (canvas, _, _) = surface.into_canvas();
@@ -609,7 +609,7 @@ fn bg_image_too_large_surfaces_config_error() {
         fx.session,
         fx.app,
         Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(parley::FontContext::new())),
+        crate::fonts::test_font_collection(),
     );
     let bg_cache = Rc::clone(&surface.bg_img);
     let (canvas, _, _) = surface.into_canvas();
@@ -656,7 +656,7 @@ fn kitty_image_too_large_drops_placement() {
         fx.session.clone(),
         fx.app,
         Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(parley::FontContext::new())),
+        crate::fonts::test_font_collection(),
     );
     let (canvas, _, _) = surface.into_canvas();
     let mut view = mount_canvas_view(canvas);
@@ -689,7 +689,7 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
         fx.session,
         fx.app,
         Rc::new(RefCell::new(Palette::default())),
-        Rc::new(RefCell::new(parley::FontContext::new())),
+        crate::fonts::test_font_collection(),
     );
     let (canvas, _, _) = surface.into_canvas();
     let mut view = mount_canvas_view(canvas);
