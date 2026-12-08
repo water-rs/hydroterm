@@ -132,105 +132,16 @@ fn bell_flash_holds_then_clears() {
     assert_eq!(bell_flash_alpha(None, t0), 0.0);
 }
 
-fn blink_schedule_at(epoch: Instant, rendered_at: Instant) -> FrameSchedule {
-    FrameSchedule {
-        continuous_animation: false,
-        blink: Some(BlinkSchedule {
-            epoch,
-            rendered_phase: blink_phase_at(epoch, rendered_at),
-        }),
-    }
-}
-
 #[test]
 fn blink_phase_follows_the_half_period_cadence() {
-    let epoch = Instant::now();
-    assert_eq!(blink_phase_at(epoch, epoch), 0);
+    assert_eq!(blink_phase(Duration::ZERO), 0);
     assert!(blink_on_phase(0));
-    assert_eq!(blink_phase_at(epoch, epoch + Duration::from_millis(529)), 0);
-    assert_eq!(blink_phase_at(epoch, epoch + Duration::from_millis(530)), 1);
+    assert_eq!(blink_phase(Duration::from_millis(529)), 0);
+    assert_eq!(blink_phase(BLINK_HALF), 1);
     assert!(!blink_on_phase(1));
-    assert_eq!(
-        blink_phase_at(epoch, epoch + Duration::from_millis(1059)),
-        1
-    );
-    assert_eq!(
-        blink_phase_at(epoch, epoch + Duration::from_millis(1060)),
-        2
-    );
+    assert_eq!(blink_phase(Duration::from_millis(1059)), 1);
+    assert_eq!(blink_phase(Duration::from_millis(1060)), 2);
     assert!(blink_on_phase(2));
-}
-
-#[test]
-fn blink_deadlines_hit_every_phase_transition() {
-    let epoch = Instant::now();
-    let mut schedule = blink_schedule_at(epoch, epoch);
-    let frame = Duration::from_millis(16);
-    let mut deadlines = Vec::new();
-
-    // Walking the re-arm chain: each deadline lands exactly on the next
-    // phase transition, and re-arming from the frame rendered there yields
-    // the transition after — never an intermediate pulse.
-    for step in 1..=187 {
-        let now = epoch + frame * step;
-        if let Some(deadline) = schedule.next_frame_deadline(now)
-            && deadline <= now
-        {
-            deadlines.push(now);
-            let blink = schedule
-                .blink
-                .expect("the blink-only fixture has a blink schedule");
-            schedule = FrameSchedule {
-                blink: Some(BlinkSchedule {
-                    rendered_phase: blink_phase_at(blink.epoch, now),
-                    ..blink
-                }),
-                ..schedule
-            };
-        }
-    }
-
-    // 187 sixteen-millisecond re-arm probes cover 2992 ms. The transitions
-    // at 530, 1060, 1590, 2120 and 2650 ms are the only blink-driven frames:
-    // the first probe at or past each transition is the frame that lands.
-    assert_eq!(deadlines.len(), 5, "{deadlines:?}");
-}
-
-#[test]
-fn continuous_animation_arms_every_frame() {
-    let epoch = Instant::now();
-    let blink_only = blink_schedule_at(epoch, epoch);
-    let schedule = FrameSchedule {
-        continuous_animation: true,
-        ..blink_only
-    };
-    let now = epoch + Duration::from_millis(100);
-    assert_eq!(
-        schedule.next_frame_deadline(now),
-        Some(now + CONTINUOUS_FRAME),
-        "one continuous frame out is sooner than the blink transition 430 ms away"
-    );
-}
-
-#[test]
-fn idle_schedule_arms_nothing() {
-    let epoch = Instant::now();
-    assert_eq!(
-        FrameSchedule {
-            continuous_animation: false,
-            blink: None
-        }
-        .next_frame_deadline(epoch),
-        None
-    );
-    assert_eq!(
-        FrameSchedule {
-            continuous_animation: false,
-            blink: None
-        }
-        .next_frame_deadline(epoch + Duration::from_secs(10)),
-        None
-    );
 }
 
 // -- logical-line model ---------------------------------------------------
@@ -241,7 +152,9 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 use waterui::log::subscriber::DefaultGuard;
 use waterui::log::subscriber::set_default;
-use waterui_graphics::backend::{CanvasSession, CanvasView, SceneFrame, SceneResources};
+use waterui_graphics::backend::{
+    CanvasSession, CanvasView, NextFrame, SceneFrame, SceneResources, SceneUpdate,
+};
 
 #[derive(Clone, Copy)]
 struct Sz(usize, usize);
@@ -363,22 +276,44 @@ fn mount_canvas_view(canvas: Canvas) -> MountedCanvas {
     }
 }
 
+/// Presents one host frame at a deterministic frame-clock instant, following
+/// the real canvas host contract: `prepare` edits the installed recording and
+/// `record` runs only when it asks for a fresh install.
+fn present_canvas_frame(
+    canvas: &mut MountedCanvas,
+    resources: &SceneResources,
+    width: f32,
+    height: f32,
+    time: waterui_graphics::backend::draw::Instant,
+) -> NextFrame {
+    use waterui_graphics::backend::draw::{Content, LayoutSize};
+
+    let frame = SceneFrame::new(width, height, 1.0, time);
+    match canvas.view.prepare(&mut canvas.session, resources, frame) {
+        SceneUpdate::Retained { next } => next,
+        SceneUpdate::Record => {
+            let mut next = NextFrame::Idle;
+            let _content = Content::record(&LayoutSize::new(), |recorder| {
+                next = canvas
+                    .view
+                    .record(&mut canvas.session, recorder, resources, frame);
+            });
+            next
+        }
+    }
+}
+
 fn record_canvas_frame(
     canvas: &mut MountedCanvas,
     resources: &SceneResources,
     width: f32,
     height: f32,
 ) {
-    use waterui_graphics::backend::draw::{Content, Instant, LayoutSize};
+    use waterui_graphics::backend::draw::Instant;
     // First pass applies layout box (`size`); second pass records any stale
     // `Cx::scope` region triggered by the box change and publishes statuses.
     for _ in 0..2 {
-        let frame = SceneFrame::new(width, height, 1.0, Instant::now());
-        let _content = Content::record(&LayoutSize::new(), |recorder| {
-            let _ = canvas
-                .view
-                .record(&mut canvas.session, recorder, resources, frame);
-        });
+        present_canvas_frame(canvas, resources, width, height, Instant::now());
     }
 }
 
@@ -723,83 +658,205 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
     record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
 }
 
-// -- blink frame-timer scheduling ---------------------------------------
+// -- framework clock scheduling -------------------------------------------
 
-/// The blink deadline after rendering phase `p` is the instant phase `p + 1`
-/// begins: `epoch + (p + 1) * BLINK_HALF`.
-#[test]
-fn blink_deadline_is_the_next_phase_transition() {
-    let epoch = Instant::now();
-    let schedule = FrameSchedule {
-        continuous_animation: false,
-        blink: Some(BlinkSchedule {
-            epoch,
-            rendered_phase: 0,
-        }),
-    };
-    assert_eq!(
-        schedule.next_frame_deadline(epoch),
-        Some(epoch + BLINK_HALF)
+fn clock_fixture_with(
+    cursor_blink: bool,
+    prepare: impl FnOnce(&mut TermSurface),
+) -> (LimitedFixtures, MountedCanvas, Binding<u64>) {
+    let fx = limited_fixtures();
+    fx.app.cfg.borrow_mut().config.cursor_blink = Some(cursor_blink);
+    let mut surface = TermSurface::new(
+        fx.session.clone(),
+        fx.app.clone(),
+        Rc::new(RefCell::new(Palette::default())),
+        crate::fonts::test_font_collection(),
     );
-    let later = FrameSchedule {
-        continuous_animation: false,
-        blink: Some(BlinkSchedule {
-            epoch,
-            rendered_phase: 3,
-        }),
-    };
+    prepare(&mut surface);
+    let frame_tick = surface.frame_tick.clone();
+    let (canvas, _, _) = surface.into_canvas();
+    (fx, mount_canvas_view(canvas), frame_tick)
+}
+
+fn clock_fixture(cursor_blink: bool) -> (LimitedFixtures, MountedCanvas, Binding<u64>) {
+    clock_fixture_with(cursor_blink, |_| {})
+}
+
+/// Cursor blink files the framework's discrete deadlines: an unrelated frame
+/// before the transition changes nothing, the transition frame re-records the
+/// terminal exactly once, and the next deadline is the following transition.
+#[test]
+fn blink_clock_files_deadlines_and_invalidates_only_at_transitions() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, frame_tick) = clock_fixture(true);
+    let t0 = Instant::now();
+    let first = present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0);
+    assert_eq!(first, NextFrame::At(t0 + BLINK_HALF));
+    let initial_tick = frame_tick.snapshot();
+
+    let early = t0 + Duration::from_millis(200);
     assert_eq!(
-        later.next_frame_deadline(epoch),
-        Some(epoch + BLINK_HALF * 4)
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, early),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+    assert_eq!(
+        frame_tick.snapshot(),
+        initial_tick,
+        "a frame before the periodic deadline must not re-record the terminal"
+    );
+
+    let transition = t0 + BLINK_HALF;
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, transition),
+        NextFrame::At(t0 + BLINK_HALF * 2)
+    );
+    assert_eq!(
+        frame_tick.snapshot(),
+        initial_tick + 1,
+        "the phase transition bumps the terminal scope exactly once"
     );
 }
 
-/// Continuous animation drives frames at the display-ish cadence; combined
-/// with blink the earlier deadline wins; an idle schedule asks for nothing.
+/// With blink and continuous animation off the canvas files no time-driven
+/// frame at all: the idle state costs zero frames.
 #[test]
-fn frame_deadline_combines_blink_and_continuous_animation() {
-    let epoch = Instant::now();
-    let now = epoch + Duration::from_millis(100);
-    let continuous = FrameSchedule {
-        continuous_animation: true,
-        blink: Some(BlinkSchedule {
-            epoch,
-            rendered_phase: 0,
-        }),
-    };
+fn idle_surface_files_no_frame_request() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, _) = clock_fixture(false);
+    let t0 = Instant::now();
+    for at in [t0, t0 + Duration::from_secs(2)] {
+        assert_eq!(
+            present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, at),
+            NextFrame::Idle
+        );
+    }
+}
+
+/// A live visual bell observes the framework's continuous clock, which files
+/// continuous frames through `NextFrame::Perpetual`.
+#[test]
+fn live_bell_animation_files_continuous_frames() {
+    let (fx, mut canvas, _) = clock_fixture_with(false, |surface| {
+        surface.bell_at = Some(std::time::Instant::now());
+    });
+    let t0 = waterui_graphics::backend::draw::Instant::now();
     assert_eq!(
-        continuous.next_frame_deadline(now),
-        Some(now + CONTINUOUS_FRAME),
-        "the continuous frame is sooner than the 430 ms-away blink transition"
-    );
-    assert_eq!(
-        FrameSchedule {
-            continuous_animation: false,
-            blink: None
-        }
-        .next_frame_deadline(now),
-        None
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::Perpetual,
+        "the bell flash is live"
     );
 }
 
-/// A deadline already past fires immediately — a render delayed beyond its
-/// phase transition re-renders as soon as the executor can.
+/// An already-expired bell leaves the continuous clock unobserved, so the
+/// canvas files no time-driven frames. The wall-clock expiry crossing itself
+/// is covered by `bell_flash_holds_then_clears`; host integration cannot move
+/// that wall clock deterministically.
 #[test]
-fn blink_deadline_in_the_past_is_immediate() {
-    let epoch = Instant::now();
-    let schedule = FrameSchedule {
-        continuous_animation: false,
-        blink: Some(BlinkSchedule {
-            epoch,
-            rendered_phase: 0,
-        }),
-    };
-    let past = epoch + BLINK_HALF + Duration::from_millis(10);
-    let deadline = schedule
-        .next_frame_deadline(past)
-        .expect("blink always carries a deadline");
-    assert!(
-        deadline <= past,
-        "the transition instant already passed: {deadline:?} <= {past:?}"
+fn expired_bell_animation_returns_to_idle() {
+    let (fx, mut canvas, _) = clock_fixture_with(false, |surface| {
+        surface.bell_at = Some(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs_f32(BELL_FLASH_SECS + 0.05))
+                .expect("the test process has been up longer than the bell flash"),
+        );
+    });
+    let t0 = waterui_graphics::backend::draw::Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::Idle
+    );
+}
+
+/// Turning blink off drops the clock observation: the next render files no
+/// further deadline, without cancelling any hydroterm-owned timer.
+#[test]
+fn disabling_blink_drops_the_deadline() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, frame_tick) = clock_fixture(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+    fx.app.cfg.borrow_mut().config.cursor_blink = Some(false);
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    assert_eq!(
+        present_canvas_frame(
+            &mut canvas,
+            &fx.resources,
+            800.0,
+            600.0,
+            t0 + Duration::from_millis(20)
+        ),
+        NextFrame::Idle
+    );
+}
+
+/// The clock is created once for the canvas mount: an unrelated terminal
+/// re-recording before the transition must not restart its phase cadence.
+#[test]
+fn blink_cadence_survives_unrelated_terminal_re_recording() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, frame_tick) = clock_fixture(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    let early = t0 + Duration::from_millis(200);
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, early),
+        NextFrame::At(t0 + BLINK_HALF),
+        "the re-recorded terminal still uses the mount-time clock, so its deadline is unchanged"
+    );
+}
+
+/// A host that misses deadlines presents one catch-up frame, not a cascade:
+/// the periodic clock advances to the latest completed step and rearms at the
+/// next phase boundary.
+#[test]
+fn blink_clock_catches_up_once_after_a_late_frame() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, frame_tick) = clock_fixture(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+    let initial_tick = frame_tick.snapshot();
+    let late = t0 + Duration::from_millis(1200);
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, late),
+        NextFrame::At(t0 + Duration::from_millis(1590))
+    );
+    assert_eq!(
+        frame_tick.snapshot(),
+        initial_tick + 1,
+        "two missed transitions coalesce into one terminal re-recording"
+    );
+}
+
+/// Collapsing the canvas drops the observations its last visible frame left
+/// registered: a zero-extent surface does not keep producing time-driven
+/// frames for a cursor nobody can see.
+#[test]
+fn zero_extent_canvas_drops_clock_observations() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, _) = clock_fixture(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 0.0, 0.0, t0),
+        NextFrame::Idle
     );
 }
