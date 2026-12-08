@@ -593,6 +593,12 @@ impl Terminal {
         }
     }
 
+    /// Bytes queued for the PTY before its deferred spawn attaches.
+    #[cfg(test)]
+    pub(crate) fn pending_input_bytes(&self) -> Vec<u8> {
+        self.pending_input.lock().unwrap().clone()
+    }
+
     /// Tell the PTY the grid resized. A same-size call is a full no-op —
     /// the reference's `resize` returns early on identical grid dims, and
     /// ours must too: clearing the prompt row without a real pty resize
