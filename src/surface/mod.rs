@@ -49,7 +49,7 @@ use waterui::layout::{Affine2, Point as UiPoint, Rect as UiRect, Size as UiSize}
 use waterui::log;
 use waterui::reactive::SignalExt as _;
 use waterui::snackbar::Snackbar;
-use waterui::task::spawn_local;
+use waterui::task::{sleep, spawn_local};
 use waterui::window::{UserAttention, WindowState};
 use waterui::{Binding, Signal, Str, binding};
 
@@ -73,38 +73,87 @@ struct BlinkSchedule {
     rendered_phase: u128,
 }
 
-/// When the next frame is needed, in the only form the clock watcher may
+/// When the next frame is needed, in the only form the frame timer may
 /// read: copied values, never a borrow of draw, input, or shared state. nami
 /// notifies the `frame_tick` scope synchronously, so a borrow held here would
 /// be live when the write reentered the render closure.
 #[derive(Clone, Copy)]
 struct FrameSchedule {
-    /// Bell, resize-overlay, or search animation needs every clock tick.
+    /// Bell, resize-overlay, or search animation needs a frame every
+    /// `CONTINUOUS_FRAME`.
     continuous_animation: bool,
-    /// Cursor blink needs a tick only after the phase rendered last changes.
+    /// Cursor blink needs a frame at each phase transition after the one
+    /// rendered last.
     blink: Option<BlinkSchedule>,
 }
 
+/// The frame cadence of continuous animation (bell flash, resize overlay,
+/// search) — the rate the `Cx::time()` ticks were meant to approximate.
+/// Time-bounded work only: the schedule drops `continuous_animation` as soon
+/// as the animation ends, and the timer stops being armed.
+const CONTINUOUS_FRAME: Duration = Duration::from_millis(16);
+
 impl FrameSchedule {
-    const IDLE: Self = Self {
-        continuous_animation: false,
-        blink: None,
-    };
-
-    fn needs_clock(self) -> bool {
-        self.continuous_animation || self.blink.is_some()
-    }
-
-    fn needs_frame(self, now: Instant) -> bool {
-        self.continuous_animation
-            || self
-                .blink
-                .is_some_and(|blink| blink_phase_at(blink.epoch, now) != blink.rendered_phase)
+    /// When the next time-driven frame becomes due: the instant blink phase
+    /// `rendered_phase + 1` begins, or one continuous-animation frame out —
+    /// whichever is sooner. `None` when nothing time-driven is live, the
+    /// idle state the terminal rests in.
+    ///
+    /// A blink deadline already in the past is returned as-is: the render
+    /// was delayed beyond its phase transition, so the re-render is due
+    /// immediately.
+    fn next_frame_deadline(self, now: Instant) -> Option<Instant> {
+        let blink = self.blink.map(|blink| {
+            let millis = (blink.rendered_phase + 1) * BLINK_HALF.as_millis();
+            blink.epoch + Duration::from_millis(u64::try_from(millis).unwrap_or(u64::MAX))
+        });
+        let continuous = self.continuous_animation.then_some(now + CONTINUOUS_FRAME);
+        [blink, continuous].into_iter().flatten().min()
     }
 }
 
+/// The deadline one rendered frame publishes to the frame timer: `Some`
+/// when a time-driven frame becomes due then, `None` when nothing
+/// time-driven is live and any armed timer must cancel.
+type FrameDeadline = Option<Instant>;
+
+/// The frame-timer driver task: each render publishes its deadline through
+/// the channel, and the driver re-arms by cancellation — dropping the
+/// pending sleeper's handle cancels it (the semantics `animate_frame`
+/// relies on), so the newest deadline always governs exactly one sleeper.
+/// When the sleeper fires it bumps `frame_tick`, re-recording the terminal
+/// scope; that render publishes the next deadline and the loop continues.
+///
+/// The canvas's own clock cannot drive this: `Cx::time()` advances only
+/// inside presented frames, so a correctly idle terminal — no frames
+/// presented — never fires a watcher on it, and keeping it observed would
+/// mean continuous display-rate rendering. The driver runs on the UI
+/// executor, which the run loop pumps independent of frame presentation.
+fn spawn_frame_timer(
+    rx: async_channel::Receiver<FrameDeadline>,
+    tick: &Binding<u64>,
+) -> Box<dyn std::any::Any> {
+    let tick = tick.clone();
+    Box::new(spawn_local(async move {
+        // Type-erased so the driver need not name the executor's task type;
+        // dropping the box drops the handle, cancelling the sleeper.
+        let mut sleeper: Option<Box<dyn std::any::Any>> = None;
+        while let Ok(deadline) = rx.recv().await {
+            drop(sleeper.take());
+            if let Some(deadline) = deadline {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let tick = tick.clone();
+                sleeper = Some(Box::new(spawn_local(async move {
+                    sleep(wait).await;
+                    tick.set(tick.snapshot().wrapping_add(1));
+                })));
+            }
+        }
+    }))
+}
+
 /// Cursor blink phase at `now`, the single phase function shared by the
-/// render pass and the clock watcher's scheduling decision.
+/// render pass and the frame timer's deadline computation.
 fn blink_phase_at(epoch: Instant, now: Instant) -> u128 {
     now.saturating_duration_since(epoch).as_millis() / BLINK_HALF.as_millis()
 }
@@ -430,6 +479,8 @@ pub(in crate::surface) struct WakeState {
     pub(in crate::surface) wake_epoch: Cell<u64>,
     /// The parked drain future; cancelled on teardown.
     pub(in crate::surface) wake_task: Option<Box<dyn std::any::Any>>,
+    /// The frame-timer driver task; cancelled on teardown.
+    pub(in crate::surface) frame_timer_task: Option<Box<dyn std::any::Any>>,
     /// Kept for the teardown's `clear_wake`.
     pub(in crate::surface) terminal: std::sync::Arc<crate::terminal::Terminal>,
 }
@@ -689,11 +740,20 @@ impl TermSurface {
             wake_alive: self.wake_alive,
             wake_epoch: self.wake_epoch,
             wake_task: self.wake_task,
+            frame_timer_task: None,
             terminal: std::sync::Arc::clone(&sh.session.terminal),
         }));
         let hover_cursor = sh.hover_cursor.clone();
         let frame_tick = sh.frame_tick.clone();
         let a11y_value = sh.a11y_value.clone();
+        // The frame-timer pipe: renders publish the next time-driven
+        // deadline; the driver task — spawned at mount alongside the wake
+        // drain, where the UI executor is live — re-arms by cancellation
+        // (see `spawn_frame_timer`). The publish is a plain `try_send`: no
+        // executor and no borrow of draw state, so the draw path can never
+        // panic or be reentered through it.
+        let (frame_due_tx, frame_due_rx) = async_channel::unbounded::<FrameDeadline>();
+        let frame_due_rx = Rc::new(RefCell::new(Some(frame_due_rx)));
         let install_on_mount = {
             let wake = Rc::clone(&wake);
             let sh = sh.clone();
@@ -704,19 +764,20 @@ impl TermSurface {
             move || {
                 let _keep = &ballast;
                 wake.borrow_mut().ensure_wake_installed(&sh);
+                if let Some(rx) = frame_due_rx.borrow_mut().take() {
+                    wake.borrow_mut().frame_timer_task =
+                        Some(spawn_frame_timer(rx, &sh.frame_tick));
+                }
             }
         };
         let caret_sh = sh.clone();
-        let frame_schedule = Rc::new(Cell::new(FrameSchedule::IDLE));
         let canvas = Canvas::new({
             let wake = Rc::clone(&wake);
             let draw_state = Rc::clone(&draw_state);
             move |cx| {
                 let size = cx.size();
-                let clock = cx.time();
-                let tick_for_clock = frame_tick.clone();
                 let draw_cell = Rc::clone(&draw_state);
-                let schedule_for_frame = Rc::clone(&frame_schedule);
+                let frame_due = frame_due_tx.clone();
                 let wake = Rc::clone(&wake);
                 cx.scope(size.zip(&frame_tick), move |inner_cx, &(box_size, _)| {
                     if box_size.width <= 0.0 || box_size.height <= 0.0 {
@@ -726,21 +787,7 @@ impl TermSurface {
                         let mut draw = draw_cell.borrow_mut();
                         draw.render_canvas(inner_cx, box_size.width, box_size.height)
                     };
-                    schedule_for_frame.set(schedule);
-                    if schedule.needs_clock() {
-                        let schedule_state = Rc::clone(&schedule_for_frame);
-                        let tick = tick_for_clock.clone();
-                        let guard = clock.watch(move |_| {
-                            // `get` copies the whole scheduling decision. No
-                            // borrow of draw/input/shared state exists here,
-                            // so the synchronous re-render caused by `set`
-                            // cannot reenter a borrowed cell.
-                            if schedule_state.get().needs_frame(Instant::now()) {
-                                tick.set(tick.snapshot().wrapping_add(1));
-                            }
-                        });
-                        inner_cx.keep(guard);
-                    }
+                    let _ = frame_due.try_send(schedule.next_frame_deadline(Instant::now()));
                     // Keep the wake pipe alive exactly as long as the
                     // recording is.
                     let _keep = &wake;
