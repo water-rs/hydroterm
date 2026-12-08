@@ -65,6 +65,54 @@ use crate::terminal::TermEvent;
 
 /// Blink half-period for the cursor.
 const BLINK_HALF: Duration = Duration::from_millis(530);
+
+/// The blink state one rendered frame publishes to the clock watcher.
+#[derive(Clone, Copy)]
+struct BlinkSchedule {
+    epoch: Instant,
+    rendered_phase: u128,
+}
+
+/// When the next frame is needed, in the only form the clock watcher may
+/// read: copied values, never a borrow of draw, input, or shared state. nami
+/// notifies the `frame_tick` scope synchronously, so a borrow held here would
+/// be live when the write reentered the render closure.
+#[derive(Clone, Copy)]
+struct FrameSchedule {
+    /// Bell, resize-overlay, or search animation needs every clock tick.
+    continuous_animation: bool,
+    /// Cursor blink needs a tick only after the phase rendered last changes.
+    blink: Option<BlinkSchedule>,
+}
+
+impl FrameSchedule {
+    const IDLE: Self = Self {
+        continuous_animation: false,
+        blink: None,
+    };
+
+    fn needs_clock(self) -> bool {
+        self.continuous_animation || self.blink.is_some()
+    }
+
+    fn needs_frame(self, now: Instant) -> bool {
+        self.continuous_animation
+            || self
+                .blink
+                .is_some_and(|blink| blink_phase_at(blink.epoch, now) != blink.rendered_phase)
+    }
+}
+
+/// Cursor blink phase at `now`, the single phase function shared by the
+/// render pass and the clock watcher's scheduling decision.
+fn blink_phase_at(epoch: Instant, now: Instant) -> u128 {
+    now.saturating_duration_since(epoch).as_millis() / BLINK_HALF.as_millis()
+}
+
+fn blink_on_phase(phase: u128) -> bool {
+    phase.is_multiple_of(2)
+}
+
 /// Bell flash decay time.
 const BELL_FLASH_SECS: f32 = 0.15;
 
@@ -659,6 +707,7 @@ impl TermSurface {
             }
         };
         let caret_sh = sh.clone();
+        let frame_schedule = Rc::new(Cell::new(FrameSchedule::IDLE));
         let canvas = Canvas::new({
             let wake = Rc::clone(&wake);
             let draw_state = Rc::clone(&draw_state);
@@ -667,19 +716,28 @@ impl TermSurface {
                 let clock = cx.time();
                 let tick_for_clock = frame_tick.clone();
                 let draw_cell = Rc::clone(&draw_state);
+                let schedule_for_frame = Rc::clone(&frame_schedule);
                 let wake = Rc::clone(&wake);
                 cx.scope(size.zip(&frame_tick), move |inner_cx, &(box_size, _)| {
                     if box_size.width <= 0.0 || box_size.height <= 0.0 {
                         return;
                     }
-                    let animate = {
+                    let schedule = {
                         let mut draw = draw_cell.borrow_mut();
                         draw.render_canvas(inner_cx, box_size.width, box_size.height)
                     };
-                    if animate {
+                    schedule_for_frame.set(schedule);
+                    if schedule.needs_clock() {
+                        let schedule_state = Rc::clone(&schedule_for_frame);
                         let tick = tick_for_clock.clone();
                         let guard = clock.watch(move |_| {
-                            tick.set(tick.snapshot().wrapping_add(1));
+                            // `get` copies the whole scheduling decision. No
+                            // borrow of draw/input/shared state exists here,
+                            // so the synchronous re-render caused by `set`
+                            // cannot reenter a borrowed cell.
+                            if schedule_state.get().needs_frame(Instant::now()) {
+                                tick.set(tick.snapshot().wrapping_add(1));
+                            }
                         });
                         inner_cx.keep(guard);
                     }
@@ -1327,11 +1385,6 @@ impl DrawState {
         });
     }
 
-    /// Cursor blink phase for `Instant::now()`.
-    pub(super) fn blink_on(&self) -> bool {
-        (self.blink_epoch.elapsed().as_millis() / BLINK_HALF.as_millis()).is_multiple_of(2)
-    }
-
     /// Returns true when the key changed scene or UI state and needs a
     /// frame now (overlay/edit/action paths); a key that only writes bytes
     /// to the PTY returns false — its visible effect is the echoed output,
@@ -1392,8 +1445,9 @@ impl DrawState {
         frame.set(UiRect::new(cur.origin(), size));
     }
 
-    /// Record the terminal's drawing into the canvas's `Cx`.
-    pub(super) fn build(&mut self, cx: &mut Cx, width: f32, height: f32) {
+    /// Record the terminal's drawing into the canvas's `Cx`, using the
+    /// already sampled blink visibility for this frame.
+    pub(super) fn build(&mut self, cx: &mut Cx, width: f32, height: f32, blink_on: bool) {
         // `scroll-to-bottom = output` — new program output while
         // scrolled snaps the viewport to the live edge before the
         // frame's grid read (Ghostty; the reference documents the
@@ -1519,7 +1573,6 @@ impl DrawState {
                 |h| (h.spans.clone(), h.digits.clone()),
             )
         };
-        let blink_on = self.blink_on();
         let focused = self.sh.focused.get();
         let cursor_invert_fg_bg = self.sh.app.config(|c| c.cursor_invert_fg_bg);
         let bg_opacity = self.sh.app.background_opacity.snapshot();
@@ -1711,9 +1764,10 @@ impl DrawState {
     }
 
     /// Record one terminal frame into `cx` at `(width, height)`, returning
-    /// whether time-driven animation (cursor blink, bell flash, resize badge,
-    /// or active search) needs the next `Cx::time()` tick.
-    pub fn render_canvas(&mut self, cx: &mut Cx, width: f32, height: f32) -> bool {
+    /// the cadence at which time-driven animation needs the next `Cx::time()`
+    /// tick: every tick for bell/resize/search animation, or only the blink
+    /// phase transition after the one this frame rendered.
+    pub fn render_canvas(&mut self, cx: &mut Cx, width: f32, height: f32) -> FrameSchedule {
         let draw_start = Instant::now();
         if std::env::var_os("HYDRO_SNIFF").is_some() {
             log::debug!(
@@ -1783,7 +1837,8 @@ impl DrawState {
             self.session.resize_label.set(None);
         }
 
-        self.build(cx, width, height);
+        let blink_phase = blink_phase_at(self.blink_epoch, Instant::now());
+        self.build(cx, width, height, blink_on_phase(blink_phase));
         self.sync_a11y_value();
 
         if self.input_stats {
@@ -1799,7 +1854,13 @@ impl DrawState {
             );
         }
 
-        cursor_blinking || bell_live || resize_live || self.search.borrow().is_some()
+        FrameSchedule {
+            continuous_animation: bell_live || resize_live || self.search.borrow().is_some(),
+            blink: cursor_blinking.then_some(BlinkSchedule {
+                epoch: self.blink_epoch,
+                rendered_phase: blink_phase,
+            }),
+        }
     }
 
     pub(super) fn sync_a11y_value(&self) {
