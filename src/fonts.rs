@@ -1,26 +1,21 @@
-//! Terminal typography on the host's shared parley stack: cell metrics from a
-//! probe layout, per-run shaping with fontique's automatic fallback, and the
-//! faux-bold / faux-italic synthesis parley reports back per run.
+//! Terminal typography on the host's shared [`FontCollection`]: cell metrics
+//! from a probe shaping pass, per-run shaping with the provider's automatic
+//! fallback, and the faux-bold / faux-italic synthesis it reports back per run.
 //!
-//! The family's `parley::FontContext` belongs to the process's `Instance`,
-//! so a pane never enumerates system fonts for itself, and the shaped glyph
-//! runs hand back parley font data the scene registers as Cherenkov fonts by face
-//! identity (blob id plus collection index).
+//! The collection belongs to the Hydrolysis host and reaches every pane through
+//! the root environment, so a pane never enumerates system fonts for itself.
+//! Shaped runs hand back semantic font faces the scene registers as Cherenkov
+//! fonts by face identity (shared byte allocation plus collection index).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::fontique::Synthesis;
-use parley::setting::Tag;
-use parley::style::{FontFeature, FontFeatures, FontVariation, FontVariations};
-use parley::{
-    Alignment, AlignmentOptions, FontFamily, FontFamilyName, FontStyle, FontWeight, Layout,
-    LayoutContext, StyleProperty, style::GenericFamily,
-};
 use waterui::canvas::Font;
 use waterui::log;
+use waterui_text::{
+    FontCollection, FontFace, FontFamilyName, FontFeature, FontSlant, FontTag, FontVariation,
+    GenericFontFamily, ShapeRequest, ShapedText,
+};
 
 /// Parse one `font-feature` entry: `-tag` disables, `+tag`/`tag`/`tag=N`
 /// sets the value; tags are 4-byte OpenType feature tags.
@@ -35,20 +30,20 @@ pub fn parse_font_feature(spec: &str) -> Option<FontFeature> {
         Some((t, v)) => (t.trim(), v.trim().parse::<u16>().ok()?),
         None => (body.trim(), value),
     };
-    Some(FontFeature::new(Tag::parse(tag_s)?, value))
+    Some(FontFeature::new(FontTag::parse(tag_s)?, value))
 }
 
-/// Face identity for engine registration: the font blob's id plus the
-/// face's index inside it. Faces sharing one file — a `.ttc` collection —
-/// carry the same blob id and are only told apart by the index, so the
+/// Face identity for engine registration: the shared font bytes' id plus the
+/// face's index inside them. Faces sharing one file — a `.ttc` collection —
+/// carry the same byte identity and are only told apart by the index, so the
 /// pair is the registration key and the `FontSource` fed to the engine.
-fn font_key(fd: &parley::FontData) -> (u64, u32) {
-    (fd.data.id(), fd.index)
+fn font_key(face: &FontFace) -> (usize, u32) {
+    (face.bytes().id(), face.index())
 }
 
 /// Families asked for first, in preference order. Everything they cannot
-/// cover — box drawing, CJK, emoji — falls back through fontique's own
-/// cascade rather than a hand-rolled face list.
+/// cover — box drawing, CJK, emoji — falls back through the host provider's
+/// own cascade rather than a hand-rolled face list.
 const PRIMARY_FAMILIES: &[&str] = &[
     "JetBrains Mono",
     "Fira Code",
@@ -80,20 +75,18 @@ pub struct CellMetrics {
 }
 
 /// Shaping state shared by every draw pass of one pane: the host's font
-/// collection handle, a reusable parley `LayoutContext`, and the resolved
-/// primary family.
+/// collection handle and the resolved primary family stack.
 pub struct TermFonts {
-    font_cx: Rc<RefCell<parley::FontContext>>,
-    layout_cx: LayoutContext<[u8; 4]>,
-    /// The primary monospace family as a parley `FontFamily` — a named family
-    /// when one of the preferences is installed, generic monospace otherwise.
-    family: FontFamily<'static>,
+    collection: FontCollection,
+    /// The primary monospace family fallback stack — named families first,
+    /// generic families where configured or resolved, and generic emoji last.
+    family: Vec<FontFamilyName>,
     /// `font-family-bold` / `font-family-italic` /
     /// `font-family-bold-italic` per-style overrides (Ghostty);
     /// `None` falls back to `family`.
-    family_bold: Option<FontFamily<'static>>,
-    family_italic: Option<FontFamily<'static>>,
-    family_bold_italic: Option<FontFamily<'static>>,
+    family_bold: Option<Vec<FontFamilyName>>,
+    family_italic: Option<Vec<FontFamilyName>>,
+    family_bold_italic: Option<Vec<FontFamilyName>>,
     size_px: f32,
     /// `adjust-cell-width`/`adjust-cell-height` — spacing added to the
     /// measured cell (fraction of the cell or absolute points).
@@ -105,108 +98,77 @@ pub struct TermFonts {
     features: Vec<FontFeature>,
     /// `font-codepoint-map` — chars inside a range shape with this
     /// family instead of the run's family; first match wins.
-    codepoint_map: Vec<(std::ops::RangeInclusive<u32>, FontFamily<'static>)>,
+    codepoint_map: Vec<(std::ops::RangeInclusive<u32>, Vec<FontFamilyName>)>,
     /// `font-style` — the plain run's default weight and style.
-    font_style: (FontWeight, FontStyle),
+    font_style: (f32, FontSlant),
     /// `font-style-bold`/`font-style-italic`/`font-style-bold-italic` —
     /// named styles that replace the fixed variant mapping (bold→700,
     /// italic→Italic) when set; `None` keeps the fixed mapping.
-    style_bold: Option<(FontWeight, FontStyle)>,
-    style_italic: Option<(FontWeight, FontStyle)>,
-    style_bold_italic: Option<(FontWeight, FontStyle)>,
+    style_bold: Option<(f32, FontSlant)>,
+    style_italic: Option<(f32, FontSlant)>,
+    style_bold_italic: Option<(f32, FontSlant)>,
     /// `font-variation` family — OpenType axis settings per face
     /// (`wght=700,wdth=85`); each applies only to its own run and does
     /// not inherit.
     variations: [Option<Vec<FontVariation>>; 4],
-    /// Semantic `Canvas` font handles keyed by face identity — the blob
-    /// id AND the collection index, since faces in one font file (a
-    /// `.ttc`) share the blob. Clones share one target registration.
-    font_regs: HashMap<(u64, u32), Font>,
+    /// Semantic `Canvas` font handles keyed by face identity — the shared
+    /// bytes' id AND the collection index, since faces in one font file (a
+    /// `.ttc`) share the bytes. Clones share one target registration.
+    font_regs: HashMap<(usize, u32), Font>,
     pub metrics: CellMetrics,
 }
 
 impl TermFonts {
-    fn with_font_cx<R>(
-        font_cx: &Rc<RefCell<parley::FontContext>>,
-        f: impl FnOnce(&mut parley::FontContext) -> R,
-    ) -> R {
-        f(&mut font_cx.borrow_mut())
-    }
-
-    /// Resolve the primary family in the shared terminal font context and measure the cell.
+    /// Resolve the primary family in the host's font collection and measure the cell.
     /// `pref` is the configured `font-family` chain: a comma-joined list
     /// where each entry names an installed family, a generic alias, or is
     /// skipped if unresolvable — every resolvable entry joins the ordered
     /// fallback list (Ghostty repeated `font-family` semantics: glyph
     /// lookup tries family 1, then 2, ...). Generic aliases like
     /// `monospace`/`serif` map to their generic family.
-    pub fn load(font_cx: Rc<RefCell<parley::FontContext>>, size_pt: f32, pref: &str) -> Self {
-        let (family, family_name) = {
-            let fonts = &mut font_cx.borrow_mut();
-            let mut list: Vec<FontFamilyName> = Vec::new();
-            let mut primary_name: Option<String> = None;
-            for name in pref.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                let resolved = match name.to_ascii_lowercase().as_str() {
-                    "monospace" => Some(FontFamilyName::Generic(GenericFamily::Monospace)),
-                    "sans-serif" | "sans" => {
-                        Some(FontFamilyName::Generic(GenericFamily::SansSerif))
-                    }
-                    "serif" => Some(FontFamilyName::Generic(GenericFamily::Serif)),
-                    "cursive" => Some(FontFamilyName::Generic(GenericFamily::Cursive)),
-                    "fantasy" => Some(FontFamilyName::Generic(GenericFamily::Fantasy)),
-                    "system-ui" | "ui" => Some(FontFamilyName::Generic(GenericFamily::SystemUi)),
-                    "emoji" => Some(FontFamilyName::Generic(GenericFamily::Emoji)),
-                    "math" => Some(FontFamilyName::Generic(GenericFamily::Math)),
-                    _ => fonts
-                        .collection
-                        .family_by_name(name)
-                        .map(|_| FontFamilyName::Named(std::borrow::Cow::Owned(name.to_string()))),
-                };
-                if let Some(f) = resolved {
-                    if primary_name.is_none() {
-                        primary_name = Some(name.to_string());
-                    }
-                    list.push(f);
+    pub fn load(collection: FontCollection, size_pt: f32, pref: &str) -> Self {
+        let mut list: Vec<FontFamilyName> = Vec::new();
+        let mut primary_name: Option<String> = None;
+        for name in pref.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if let Some(family) = resolve_family_name(&collection, name) {
+                if primary_name.is_none() {
+                    primary_name = Some(name.to_string());
+                }
+                list.push(family);
+            }
+        }
+        if list.is_empty() {
+            // No configured name resolved: fall back to the built-in
+            // preference order, then generic monospace.
+            let name = PRIMARY_FAMILIES
+                .iter()
+                .copied()
+                .find(|name| *name != "monospace" && collection.has_family(name));
+            match name {
+                Some(name) => {
+                    primary_name = Some(name.to_string());
+                    list.push(FontFamilyName::named(name));
+                }
+                None => {
+                    primary_name = Some("monospace".to_string());
+                    list.push(FontFamilyName::generic(GenericFontFamily::Monospace));
                 }
             }
-            if list.is_empty() {
-                // No configured name resolved: fall back to the built-in
-                // preference order, then generic monospace.
-                let name = PRIMARY_FAMILIES.iter().copied().find(|name| {
-                    *name != "monospace" && fonts.collection.family_by_name(name).is_some()
-                });
-                match name {
-                    Some(name) => {
-                        primary_name = Some(name.to_string());
-                        list.push(FontFamilyName::Named(std::borrow::Cow::Owned(
-                            name.to_string(),
-                        )));
-                    }
-                    None => {
-                        primary_name = Some("monospace".to_string());
-                        list.push(FontFamilyName::Generic(GenericFamily::Monospace));
-                    }
-                }
-            }
-            // The generic emoji family is always last so clustered emoji
-            // (ZWJ sequences, keycaps, flags) resolve to the color emoji
-            // font instead of a monochrome symbols fallback — unless the
-            // user already chained it themselves.
-            let emoji = FontFamilyName::Generic(GenericFamily::Emoji);
-            if !list.contains(&emoji) {
-                list.push(emoji);
-            }
-            (
-                FontFamily::List(std::borrow::Cow::Owned(list)),
-                primary_name.unwrap_or_default(),
-            )
-        };
+        }
+        // The generic emoji family is always last so clustered emoji
+        // (ZWJ sequences, keycaps, flags) resolve to the color emoji
+        // font instead of a monochrome symbols fallback — unless the
+        // user already chained it themselves.
+        let emoji = FontFamilyName::generic(GenericFontFamily::Emoji);
+        if !list.contains(&emoji) {
+            list.push(emoji);
+        }
+        let family_name = primary_name.unwrap_or_default();
         log::info!(family = %family_name, "terminal primary font");
 
         let mut fonts = Self {
-            font_cx,
-            layout_cx: LayoutContext::new(),
-            family,
+            collection,
+            family: list,
             family_bold: None,
             family_italic: None,
             family_bold_italic: None,
@@ -218,7 +180,7 @@ impl TermFonts {
             baseline_adjust: crate::config::CellAdjust::None,
             features: Vec::new(),
             codepoint_map: Vec::new(),
-            font_style: (FontWeight::new(400.0), FontStyle::Normal),
+            font_style: (400.0, FontSlant::Normal),
             style_bold: None,
             style_italic: None,
             style_bold_italic: None,
@@ -230,14 +192,17 @@ impl TermFonts {
         fonts
     }
 
-    /// Look up or construct the semantic `Canvas` [`Font`] for `fd`.
+    /// Look up or construct the semantic `Canvas` [`Font`] for `face`.
     /// Clones share one underlying `Arc`, so every render target registers
     /// each face once and re-registers automatically across engine rebuilds.
-    pub fn font(&mut self, fd: &parley::FontData) -> Font {
-        let key = font_key(fd);
+    pub fn font(&mut self, face: &FontFace) -> Font {
+        let key = font_key(face);
         self.font_regs
             .entry(key)
-            .or_insert_with(|| Font::from_bytes(Arc::<[u8]>::from(fd.data.data()), fd.index))
+            .or_insert_with(|| {
+                let bytes = face.bytes();
+                Font::from_bytes(Arc::<[u8]>::from(bytes.as_ref()), face.index())
+            })
             .clone()
     }
 
@@ -245,23 +210,17 @@ impl TermFonts {
     /// `font-family`; an uninstalled name drops that entry. Re-measure
     /// since a mapped face can advance differently.
     pub fn set_codepoint_map(&mut self, entries: &[(u32, u32, String)]) {
-        let font_cx = self.font_cx.clone();
-        Self::with_font_cx(&font_cx, |fonts| {
-            self.codepoint_map = entries
-                .iter()
-                .filter_map(|(lo, hi, fam)| {
-                    resolve_family_name(fonts, fam).map(|name| {
-                        (
-                            *lo..=*hi,
-                            FontFamily::List(std::borrow::Cow::Owned(vec![
-                                name,
-                                FontFamilyName::Generic(GenericFamily::Emoji),
-                            ])),
-                        )
-                    })
+        self.codepoint_map = entries
+            .iter()
+            .filter_map(|(lo, hi, fam)| {
+                resolve_family_name(&self.collection, fam).map(|name| {
+                    (
+                        *lo..=*hi,
+                        vec![name, FontFamilyName::generic(GenericFontFamily::Emoji)],
+                    )
                 })
-                .collect();
-        });
+            })
+            .collect();
         self.metrics = self.probe_metrics();
     }
 
@@ -271,7 +230,7 @@ impl TermFonts {
     pub fn set_font_style(&mut self, style: &Option<String>) {
         self.font_style = style
             .as_deref()
-            .map_or((FontWeight::new(400.0), FontStyle::Normal), named_style);
+            .map_or((400.0, FontSlant::Normal), named_style);
         self.metrics = self.probe_metrics();
     }
 
@@ -302,22 +261,14 @@ impl TermFonts {
         italic: &Option<String>,
         bold_italic: &Option<String>,
     ) {
-        let font_cx = self.font_cx.clone();
-        Self::with_font_cx(&font_cx, |fonts| {
-            let mut resolve = |pref: &Option<String>| {
-                pref.as_deref().and_then(|pref| {
-                    resolve_family_name(fonts, pref).map(|name| {
-                        FontFamily::List(std::borrow::Cow::Owned(vec![
-                            name,
-                            FontFamilyName::Generic(GenericFamily::Emoji),
-                        ]))
-                    })
-                })
-            };
-            self.family_bold = resolve(bold);
-            self.family_italic = resolve(italic);
-            self.family_bold_italic = resolve(bold_italic);
-        });
+        let resolve = |pref: &Option<String>| {
+            pref.as_deref()
+                .and_then(|pref| resolve_family_name(&self.collection, pref))
+                .map(|name| vec![name, FontFamilyName::generic(GenericFontFamily::Emoji)])
+        };
+        self.family_bold = resolve(bold);
+        self.family_italic = resolve(italic);
+        self.family_bold_italic = resolve(bold_italic);
     }
 
     /// Set `font-variation`/`font-variation-bold`/`font-variation-italic`/
@@ -343,7 +294,7 @@ impl TermFonts {
     /// Re-resolve the primary family after `font-family` changed (hot
     /// reload): re-run the preference cascade and re-measure the cell.
     pub fn reload_family(&mut self, pref: &str) {
-        let fresh = Self::load(self.font_cx.clone(), self.size_px, pref);
+        let fresh = Self::load(self.collection.clone(), self.size_px, pref);
         self.family = fresh.family;
         self.metrics = self.probe_metrics();
     }
@@ -375,11 +326,10 @@ impl TermFonts {
     }
 
     /// Shape `text` as one terminal line: single line, left aligned, with the
-    /// cell's style applied as the default run style. Fontique splits the
+    /// cell's style applied as the default run style. The provider splits the
     /// result into one run per face the text actually needs, which is where
     /// the terminal's font fallback now comes from.
-    pub fn shape_run(&mut self, text: &str, bold: bool, italic: bool) -> Layout<[u8; 4]> {
-        let size = self.size_px;
+    pub fn shape_run(&mut self, text: &str, bold: bool, italic: bool) -> ShapedText {
         // `font-family-bold-italic` wins, then the per-style override,
         // then the primary family (Ghostty precedence).
         let family = match (bold, italic) {
@@ -394,94 +344,51 @@ impl TermFonts {
             (false, false) => &self.family,
         }
         .clone();
-        let font_cx = self.font_cx.clone();
-        Self::with_font_cx(&font_cx, |fonts| {
-            let mut builder = self.layout_cx.ranged_builder(fonts, text, 1.0, false);
-            builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
-            builder.push_default(StyleProperty::FontSize(size));
-            builder.push_default(StyleProperty::FontFamily(family));
-            // `font-style` supplies the regular run's own weight/style;
-            // SGR bold/italic keeps its fixed mapping.
-            let (weight, style) = match (bold, italic) {
-                (true, true) => self
-                    .style_bold_italic
-                    .unwrap_or((FontWeight::new(700.0), FontStyle::Italic)),
-                (true, false) => self
-                    .style_bold
-                    .unwrap_or((FontWeight::new(700.0), FontStyle::Normal)),
-                (false, true) => self
-                    .style_italic
-                    .unwrap_or((FontWeight::new(400.0), FontStyle::Italic)),
-                (false, false) => self.font_style,
-            };
-            builder.push_default(StyleProperty::FontWeight(weight));
-            builder.push_default(StyleProperty::FontStyle(style));
-            // `font-variation*` axes ride the same (bold, italic) slot —
-            // the regular axis set is face 0, per-variant overrides are
-            // 1..3 and never inherit the regular set.
-            let variant_idx = match (bold, italic) {
-                (false, false) => 0usize,
-                (true, false) => 1,
-                (false, true) => 2,
-                (true, true) => 3,
-            };
-            if let Some(v) = &self.variations[variant_idx] {
-                builder.push_default(StyleProperty::FontVariations(FontVariations::List(
-                    std::borrow::Cow::Owned(v.clone()),
-                )));
-            }
-            if !self.features.is_empty() {
-                builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(
-                    std::borrow::Cow::Owned(self.features.clone()),
-                )));
-            }
-            if !self.codepoint_map.is_empty() {
-                // Group consecutive chars that resolve to the same map
-                // entry (or none) into one range each — first match wins.
-                let mut run_start = 0usize;
-                let mut run_map: Option<usize> = None;
-                for (bi, ch) in text.char_indices() {
-                    let idx = self
-                        .codepoint_map
-                        .iter()
-                        .position(|(r, _)| r.contains(&(ch as u32)));
-                    if idx != run_map {
-                        if let Some(mi) = run_map {
-                            builder.push(
-                                StyleProperty::FontFamily(self.codepoint_map[mi].1.clone()),
-                                run_start..bi,
-                            );
-                        }
-                        run_map = idx;
-                        run_start = bi;
-                    }
-                }
-                if let Some(mi) = run_map {
-                    builder.push(
-                        StyleProperty::FontFamily(self.codepoint_map[mi].1.clone()),
-                        run_start..text.len(),
-                    );
-                }
-            }
-            let mut layout = builder.build(text);
-            layout.break_all_lines(None);
-            layout.align(Alignment::Start, AlignmentOptions::default());
-            layout
-        })
+        // `font-style` supplies the regular run's own weight/style;
+        // SGR bold/italic keeps its fixed mapping.
+        let (weight, slant) = match (bold, italic) {
+            (true, true) => self.style_bold_italic.unwrap_or((700.0, FontSlant::Italic)),
+            (true, false) => self.style_bold.unwrap_or((700.0, FontSlant::Normal)),
+            (false, true) => self.style_italic.unwrap_or((400.0, FontSlant::Italic)),
+            (false, false) => self.font_style,
+        };
+        let mut request = ShapeRequest::new(text, self.size_px)
+            .families(family)
+            .weight(weight)
+            .slant(slant)
+            .quantize(false);
+        // `font-variation*` axes ride the same (bold, italic) slot —
+        // the regular axis set is face 0, per-variant overrides are
+        // 1..3 and never inherit the regular set.
+        let variant_idx = match (bold, italic) {
+            (false, false) => 0usize,
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 3,
+        };
+        if let Some(variations) = &self.variations[variant_idx] {
+            request = request.variations(variations.iter().copied());
+        }
+        if !self.features.is_empty() {
+            request = request.features(self.features.iter().copied());
+        }
+        if !self.codepoint_map.is_empty() {
+            request = request.family_ranges(codepoint_family_ranges(text, &self.codepoint_map));
+        }
+        self.collection.shape_request(&request)
     }
 
     /// Measure the cell grid off a probe layout: digit advance for the cell
     /// width, typographic line height for the cell height.
     fn probe_metrics(&mut self) -> CellMetrics {
         const PROBE: &str = "0000000000";
-        let layout = self.shape_run(PROBE, false, false);
+        let shaped = self.shape_run(PROBE, false, false);
         let mut metrics = CellMetrics::fallback(self.size_px);
-        if let Some(line) = layout.lines().next() {
-            let m = line.metrics();
+        if let Some(m) = shaped.line_metrics().first() {
             if m.advance > 0.0 {
                 metrics.cell_w = (m.advance / PROBE.len() as f32).ceil().max(1.0);
             }
-            let height = m.line_height;
+            let height = m.ascent + m.descent + m.leading;
             if height > 0.0 {
                 metrics.cell_h = height.ceil().max(1.0);
                 metrics.baseline = m.baseline.max(0.0);
@@ -504,6 +411,34 @@ impl TermFonts {
     }
 }
 
+/// Group consecutive chars resolving to the same `font-codepoint-map` entry
+/// into one byte range each — first match wins, exactly like the config's
+/// repeated-entry precedence.
+fn codepoint_family_ranges(
+    text: &str,
+    codepoint_map: &[(std::ops::RangeInclusive<u32>, Vec<FontFamilyName>)],
+) -> Vec<(std::ops::Range<usize>, Vec<FontFamilyName>)> {
+    let mut ranges = Vec::new();
+    let mut run_start = 0usize;
+    let mut run_map: Option<usize> = None;
+    for (bi, ch) in text.char_indices() {
+        let idx = codepoint_map
+            .iter()
+            .position(|(r, _)| r.contains(&(ch as u32)));
+        if idx != run_map {
+            if let Some(mi) = run_map {
+                ranges.push((run_start..bi, codepoint_map[mi].1.clone()));
+            }
+            run_map = idx;
+            run_start = bi;
+        }
+    }
+    if let Some(mi) = run_map {
+        ranges.push((run_start..text.len(), codepoint_map[mi].1.clone()));
+    }
+    ranges
+}
+
 /// Parse one `font-variation*` value: Ghostty's `tag=value` comma list
 /// (`wght=700,wdth=85`) — tags are 4-byte OpenType axis tags, values f32.
 /// `None` on any malformed entry (the whole line is rejected, matching
@@ -512,7 +447,7 @@ pub fn parse_font_variation(spec: &str) -> Option<Vec<FontVariation>> {
     let mut out = Vec::new();
     for entry in spec.split(',') {
         let (tag_s, val_s) = entry.trim().split_once('=')?;
-        let tag = Tag::parse(tag_s.trim())?;
+        let tag = FontTag::parse(tag_s.trim())?;
         let value = val_s.trim().parse::<f32>().ok()?;
         out.push(FontVariation::new(tag, value));
     }
@@ -523,7 +458,7 @@ pub fn parse_font_variation(spec: &str) -> Option<Vec<FontVariation>> {
 /// `Light`, `Medium`, `SemiBold`, `Oblique`, …) into a weight/style
 /// pair — the same vocabulary `font-style` and the `font-style-*`
 /// variant keys share.
-fn named_style(s: &str) -> (FontWeight, FontStyle) {
+fn named_style(s: &str) -> (f32, FontSlant) {
     let s = s.to_ascii_lowercase();
     let weight = if s.contains("bold") {
         700.0
@@ -538,39 +473,35 @@ fn named_style(s: &str) -> (FontWeight, FontStyle) {
     };
     let italic = s.contains("italic") || s.contains("oblique");
     (
-        FontWeight::new(weight),
+        weight,
         if italic {
-            FontStyle::Italic
+            FontSlant::Italic
         } else {
-            FontStyle::Normal
+            FontSlant::Normal
         },
     )
 }
 
 /// Resolve one family name — generic aliases map to their generic
-/// family, anything else must name an installed family.
-fn resolve_family_name(
-    fonts: &mut parley::FontContext,
-    name: &str,
-) -> Option<FontFamilyName<'static>> {
+/// family, anything else must name a family registered in the collection.
+fn resolve_family_name(collection: &FontCollection, name: &str) -> Option<FontFamilyName> {
     let generic = match name.to_ascii_lowercase().as_str() {
-        "monospace" => Some(GenericFamily::Monospace),
-        "sans-serif" | "sans" => Some(GenericFamily::SansSerif),
-        "serif" => Some(GenericFamily::Serif),
-        "cursive" => Some(GenericFamily::Cursive),
-        "fantasy" => Some(GenericFamily::Fantasy),
-        "system-ui" | "ui" => Some(GenericFamily::SystemUi),
-        "emoji" => Some(GenericFamily::Emoji),
-        "math" => Some(GenericFamily::Math),
+        "monospace" => Some(GenericFontFamily::Monospace),
+        "sans-serif" | "sans" => Some(GenericFontFamily::SansSerif),
+        "serif" => Some(GenericFontFamily::Serif),
+        "cursive" => Some(GenericFontFamily::Cursive),
+        "fantasy" => Some(GenericFontFamily::Fantasy),
+        "system-ui" | "ui" => Some(GenericFontFamily::SystemUi),
+        "emoji" => Some(GenericFontFamily::Emoji),
+        "math" => Some(GenericFontFamily::Math),
         _ => None,
     };
-    if let Some(g) = generic {
-        return Some(FontFamilyName::Generic(g));
+    if let Some(generic) = generic {
+        return Some(FontFamilyName::generic(generic));
     }
-    fonts
-        .collection
-        .family_by_name(name)
-        .map(|_| FontFamilyName::Named(std::borrow::Cow::Owned(name.to_string())))
+    collection
+        .has_family(name)
+        .then(|| FontFamilyName::named(name.to_string()))
 }
 
 impl CellMetrics {
@@ -595,22 +526,17 @@ impl CellMetrics {
     }
 }
 
-/// Faux-bold / faux-italic flags for one shaped run, straight from the
-/// synthesis fontique computed for it.
-pub struct RunStyle {
-    /// Draw the run a second time offset right (no designed bold face).
-    pub embolden: bool,
-    /// Shear to apply for a faux oblique, in degrees (no italic face).
-    pub skew: Option<f32>,
-}
-
-impl From<Synthesis> for RunStyle {
-    fn from(s: Synthesis) -> Self {
-        Self {
-            embolden: s.embolden(),
-            skew: s.skew(),
-        }
-    }
+/// The collection unit tests shape with: Hydrolysis's real provider over the
+/// host's system fonts, with a resource context whose font directory need not
+/// exist. Production tests that need staged coverage build their own context.
+#[cfg(test)]
+pub(crate) fn test_font_collection() -> FontCollection {
+    let mut env = waterui::Environment::new();
+    env.insert(waterui::ResourceContext::new(
+        "hydroterm-test-assets",
+        "hydroterm-test-fonts",
+    ));
+    hydrolysis::native_collection(&env)
 }
 
 #[cfg(test)]
@@ -622,54 +548,48 @@ mod tests {
     /// emoji font over a monochrome symbols fallback.
     #[test]
     fn family_stack_prefers_color_emoji() {
-        let fonts = TermFonts::load(Rc::new(RefCell::new(parley::FontContext::new())), 13.0, "");
-        let FontFamily::List(list) = &fonts.family else {
-            panic!("family is not a fallback stack");
-        };
+        let fonts = TermFonts::load(test_font_collection(), 13.0, "");
         assert!(
-            list.iter()
-                .any(|f| matches!(f, FontFamilyName::Generic(GenericFamily::Emoji))),
-            "emoji generic missing from fallback stack: {list:?}"
+            fonts
+                .family
+                .iter()
+                .any(|f| *f == FontFamilyName::generic(GenericFontFamily::Emoji)),
+            "emoji generic missing from fallback stack: {:?}",
+            fonts.family
         );
     }
 
     /// A ZWJ emoji cluster shapes into a ligature: at least one visual
     /// cluster carries glyph(s) while its neighbors share the run — i.e.
-    /// fontique resolved the whole sequence with one face, not split into
+    /// the provider resolved the whole sequence with one face, not split into
     /// per-scalar fallbacks.
     #[test]
     fn zwj_cluster_shapes_as_one_ligature() {
-        let mut fonts =
-            TermFonts::load(Rc::new(RefCell::new(parley::FontContext::new())), 13.0, "");
-        let layout = fonts.shape_run(
+        let mut fonts = TermFonts::load(test_font_collection(), 13.0, "");
+        let shaped = fonts.shape_run(
             "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
             false,
             false,
         );
         let mut clusters = 0usize;
         let mut glyph_clusters = 0usize;
-        // Identify the font the cluster actually resolved to: FontData
-        // carries the font file's raw bytes, so compare with the font files
+        // Identify the font the cluster actually resolved to: FontFace
+        // carries the font file's shared bytes, so compare with the font files
         // on this system to name the resolved face.
         const NOTO_COLOR: &str = "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf";
         let mut resolved_noto = false;
-        for line in layout.lines() {
-            for item in line.items() {
-                let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
-                    continue;
-                };
-                for cluster in gr.run().visual_clusters() {
-                    clusters += 1;
-                    if cluster.glyphs().next().is_some() {
-                        glyph_clusters += 1;
-                    }
+        for run in shaped.runs() {
+            for cluster in run.clusters() {
+                clusters += 1;
+                if !run.glyphs_for_cluster(cluster).is_empty() {
+                    glyph_clusters += 1;
                 }
-                let run_font = gr.run().font().data.clone();
-                if let Ok(noto) = std::fs::read(NOTO_COLOR)
-                    && run_font.as_ref() == noto.as_slice()
-                {
-                    resolved_noto = true;
-                }
+            }
+            let run_font = run.font().bytes();
+            if let Ok(noto) = std::fs::read(NOTO_COLOR)
+                && run_font.as_ref() == noto.as_slice()
+            {
+                resolved_noto = true;
             }
         }
         assert!(glyph_clusters >= 1, "no glyphs shaped for the ZWJ cluster");
@@ -680,5 +600,37 @@ mod tests {
                 "family ZWJ cluster did not resolve to Noto Color Emoji"
             );
         }
+    }
+
+    /// A Hydrolysis collection shapes mixed ASCII, CJK and emoji through the
+    /// semantic API with cluster ranges covering every input byte. This is the
+    /// host-provider path production uses; the provider itself owns the staged
+    /// and bundled font registration.
+    #[test]
+    fn host_collection_shapes_multibyte_clusters() {
+        let collection = test_font_collection();
+        let sample = "Term 中文 日本語 한국어 😀";
+        let shaped = collection.shape_request(
+            &ShapeRequest::new(sample, 14.0)
+                .family(GenericFontFamily::Monospace)
+                .family(GenericFontFamily::Emoji)
+                .quantize(false),
+        );
+        assert!(!shaped.runs().is_empty());
+        assert_eq!(shaped.line_metrics().len(), 1);
+        let mut covered = 0usize;
+        for run in shaped.runs() {
+            assert_eq!(run.glyphs().len(), run.cluster_glyphs().len());
+            for cluster in run.clusters() {
+                assert!(sample.is_char_boundary(cluster.text_range.start));
+                assert!(sample.is_char_boundary(cluster.text_range.end));
+                assert_eq!(
+                    run.glyphs_for_cluster(cluster).len(),
+                    cluster.glyph_range.len()
+                );
+                covered += cluster.text_range.len();
+            }
+        }
+        assert_eq!(covered, sample.len());
     }
 }

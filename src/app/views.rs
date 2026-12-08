@@ -3,9 +3,9 @@ use waterui_core::handler::ViewBuilder;
 
 /// One terminal pane: the `SceneView` running `TermSurface` plus the
 /// search bar sibling above it. A `View` impl (not free-standing view code)
-/// because the process-shared terminal font context lives on the instance — grabbing it
+/// because the host-shared font collection lives in the environment — grabbing it
 /// in `body` is what math/chart do, and it lets a pane that outlives a
-/// subtree rebuild keep its single font context.
+/// subtree rebuild keep the same collection handle.
 pub(super) struct PaneLeaf {
     pub(super) session: Rc<Session>,
     pub(super) state: AppState,
@@ -16,7 +16,8 @@ pub(super) struct PaneLeaf {
 }
 
 impl View for PaneLeaf {
-    fn body(self, _env: &Environment) -> impl View {
+    fn body(self, env: &Environment) -> impl View {
+        let font_collection = FontCollection::from_env(env);
         let menu_enabled = self.session.context_menu_enabled.clone();
         // `right-click-action = context-menu` — the pane's `.context_menu`
         // item list collapses to empty while the program reports mouse
@@ -119,12 +120,13 @@ impl View for PaneLeaf {
             let shader_cfg = self.state.shader_cfg.clone();
             let surf_session = self.session.clone();
             let surf_state = self.state.clone();
+            let surf_fonts = font_collection.clone();
             let surface = watch(shader_cfg, move |(shader_paths, shader_anim)| {
                 let term_surface = TermSurface::new(
                     surf_session.clone(),
                     surf_state.clone(),
                     surf_state.palette.clone(),
-                    surf_state.instance.terminal_font_cx.clone(),
+                    surf_fonts.clone(),
                 );
                 let (canvas, hover_cursor, install_wake) = term_surface.into_canvas();
                 let canvas = canvas

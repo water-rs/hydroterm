@@ -730,10 +730,10 @@ pub fn draw_term(
     (cursor, cursor_uniform)
 }
 
-/// Shape one style run through the host's parley stack and emit one scene
-/// `GlyphRun` per run fontique split it into. Fontique's per-cluster fallback
-/// replaces the old hand-rolled coverage cascade; per-cluster cell anchoring
-/// keeps every glyph at its grid position (ligatures included).
+/// Shape one style run through the host's font collection and emit one scene
+/// `GlyphRun` per run the provider split it into. Provider fallback replaces
+/// the old hand-rolled coverage cascade; per-cluster cell anchoring keeps every
+/// glyph at its grid position (ligatures included).
 #[allow(clippy::too_many_arguments)]
 fn draw_text_run(
     cx: &mut Cx,
@@ -758,81 +758,75 @@ fn draw_text_run(
         return;
     }
 
-    let layout = ctx.fonts.shape_run(&text, style.bold, style.italic);
+    let shaped = ctx.fonts.shape_run(&text, style.bold, style.italic);
     let cw = ctx.fonts.metrics.cell_w;
     let paint = working(style.fg);
     let mut glyphs: Vec<Glyph> = Vec::new();
 
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
-                continue;
-            };
-            let run = gr.run();
-            glyphs.clear();
+    for run in shaped.runs() {
+        glyphs.clear();
 
-            // Anchor each cluster's pen at the cell its text range starts in,
-            // then advance the pen inside the cluster — a ligature spanning
-            // cells keeps its shaped geometry, wide chars stay on their cell.
-            let mut mark_idx = 0usize;
-            let mut cur_col = start;
-            let mut pen = 0.0f32;
-            for cluster in run.visual_clusters() {
-                let cs = cluster.text_range().start;
-                while mark_idx + 1 < cell_marks.len() && cell_marks[mark_idx + 1].0 <= cs {
-                    mark_idx += 1;
-                }
-                let col = cell_marks[mark_idx].1;
-                if col != cur_col {
-                    cur_col = col;
-                    pen = 0.0;
-                }
-                let cell_x = col_x(padx, cw, col);
-                for g in cluster.glyphs() {
-                    glyphs.push(Glyph {
-                        id: g.id,
-                        x: cell_x + pen + g.x,
-                        y: g.y,
-                    });
-                    pen += g.advance;
-                }
+        // Anchor each cluster's pen at the cell its text range starts in,
+        // then advance the pen inside the cluster — a ligature spanning
+        // cells keeps its shaped geometry, wide chars stay on their cell.
+        let mut mark_idx = 0usize;
+        let mut cur_col = start;
+        let mut pen = 0.0f32;
+        for cluster in run.clusters() {
+            let cs = cluster.text_range.start;
+            while mark_idx + 1 < cell_marks.len() && cell_marks[mark_idx + 1].0 <= cs {
+                mark_idx += 1;
             }
-            if glyphs.is_empty() {
-                continue;
+            let col = cell_marks[mark_idx].1;
+            if col != cur_col {
+                cur_col = col;
+                pen = 0.0;
             }
-
-            let font = ctx.fonts.font(run.font());
-            let synthesis = crate::fonts::RunStyle::from(run.synthesis());
-            let shear_x = if ctx.font_synthetic_italic {
-                synthesis.skew.map_or(0.0, |deg| (-deg).to_radians().tan())
-            } else {
-                0.0
-            };
-            let transform = Affine2::new(1.0, 0.0, shear_x, 1.0, 0.0, baseline_y);
-            let out = GlyphRun {
-                font,
-                size: run.font_size(),
-                coords: run
-                    .normalized_coords()
-                    .iter()
-                    .map(|c| c.to_bits() as f32 / 16384.0)
-                    .collect(),
-                glyphs: Arc::from(glyphs.as_slice()),
-                style: GlyphStyle::Fill,
-            };
-            cx.transform(transform, |r| r.glyphs(out.clone(), paint));
-
-            let synth_dx: f32 = if synthesis.embolden && ctx.font_synthetic_bold {
-                0.6
-            } else {
-                0.0
-            };
-            let dx = synth_dx.max(ctx.font_thicken);
-            if dx > 0.0 {
-                cx.transform(Affine2::translate(dx, baseline_y), |r| {
-                    r.glyphs(out.clone(), paint);
+            let cell_x = col_x(padx, cw, col);
+            for g in run.glyphs_for_cluster(cluster) {
+                glyphs.push(Glyph {
+                    id: g.id,
+                    x: cell_x + pen + g.x,
+                    y: g.y,
                 });
+                pen += g.advance;
             }
+        }
+        if glyphs.is_empty() {
+            continue;
+        }
+
+        let font = ctx.fonts.font(run.font());
+        let synthesis = run.synthesis();
+        let shear_x = if ctx.font_synthetic_italic {
+            synthesis.skew.map_or(0.0, |deg| (-deg).to_radians().tan())
+        } else {
+            0.0
+        };
+        let transform = Affine2::new(1.0, 0.0, shear_x, 1.0, 0.0, baseline_y);
+        let out = GlyphRun {
+            font,
+            size: run.font_size(),
+            coords: run
+                .coords()
+                .iter()
+                .map(|bits| f32::from(*bits) / 16384.0)
+                .collect(),
+            glyphs: Arc::from(glyphs.as_slice()),
+            style: GlyphStyle::Fill,
+        };
+        cx.transform(transform, |r| r.glyphs(out.clone(), paint));
+
+        let synth_dx: f32 = if synthesis.embolden && ctx.font_synthetic_bold {
+            0.6
+        } else {
+            0.0
+        };
+        let dx = synth_dx.max(ctx.font_thicken);
+        if dx > 0.0 {
+            cx.transform(Affine2::translate(dx, baseline_y), |r| {
+                r.glyphs(out.clone(), paint);
+            });
         }
     }
 }
@@ -993,19 +987,16 @@ fn draw_preedit(
     let baseline_y = row_y(pady, ch, cursor.row as usize) + m.baseline;
     let x0 = col_x(padx, cw, cursor.col);
 
-    let layout = ctx.fonts.shape_run(text, false, false);
+    let shaped = ctx.fonts.shape_run(text, false, false);
     let paint = working(ctx.palette.foreground);
 
     let mut pen = 0.0f32;
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut glyphs: Vec<Glyph> = Vec::new();
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
-                continue;
-            };
-            let start = glyphs.len();
-            for g in gr.glyphs() {
+    for run in shaped.runs() {
+        let start = glyphs.len();
+        for cluster in run.clusters() {
+            for g in run.glyphs_for_cluster(cluster) {
                 glyphs.push(Glyph {
                     id: g.id,
                     x: x0 + pen + g.x,
@@ -1013,8 +1004,8 @@ fn draw_preedit(
                 });
                 pen += g.advance;
             }
-            runs.push((start, glyphs.len()));
         }
+        runs.push((start, glyphs.len()));
     }
 
     let w = pen.max(cw);
@@ -1028,31 +1019,23 @@ fn draw_preedit(
         ),
     );
 
-    let mut idx = 0usize;
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
-                continue;
-            };
-            let (start, end) = runs[idx];
-            idx += 1;
-            let run = gr.run();
-            let font = ctx.fonts.font(run.font());
-            let out = GlyphRun {
-                font,
-                size: run.font_size(),
-                coords: run
-                    .normalized_coords()
-                    .iter()
-                    .map(|c| c.to_bits() as f32 / 16384.0)
-                    .collect(),
-                glyphs: Arc::from(&glyphs[start..end]),
-                style: GlyphStyle::Fill,
-            };
-            cx.transform(Affine2::translate(0.0, baseline_y), |r| {
-                r.glyphs(out, paint);
-            });
-        }
+    for (idx, run) in shaped.runs().iter().enumerate() {
+        let (start, end) = runs[idx];
+        let font = ctx.fonts.font(run.font());
+        let out = GlyphRun {
+            font,
+            size: run.font_size(),
+            coords: run
+                .coords()
+                .iter()
+                .map(|bits| f32::from(*bits) / 16384.0)
+                .collect(),
+            glyphs: Arc::from(&glyphs[start..end]),
+            style: GlyphStyle::Fill,
+        };
+        cx.transform(Affine2::translate(0.0, baseline_y), |r| {
+            r.glyphs(out, paint);
+        });
     }
     cx.stroke(
         CanvasLine::new(
@@ -1074,18 +1057,15 @@ fn draw_chip_text(
     color: Rgb,
     ctx: &mut DrawContext<'_>,
 ) {
-    let layout = ctx.fonts.shape_run(text, false, false);
+    let shaped = ctx.fonts.shape_run(text, false, false);
     let paint = working(color);
     let mut pen = 0.0f32;
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut glyphs: Vec<Glyph> = Vec::new();
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
-                continue;
-            };
-            let start = glyphs.len();
-            for g in gr.glyphs() {
+    for run in shaped.runs() {
+        let start = glyphs.len();
+        for cluster in run.clusters() {
+            for g in run.glyphs_for_cluster(cluster) {
                 glyphs.push(Glyph {
                     id: g.id,
                     x: x0 + pen + g.x,
@@ -1093,34 +1073,26 @@ fn draw_chip_text(
                 });
                 pen += g.advance;
             }
-            runs.push((start, glyphs.len()));
         }
+        runs.push((start, glyphs.len()));
     }
-    let mut idx = 0usize;
-    for line in layout.lines() {
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else {
-                continue;
-            };
-            let (start, end) = runs[idx];
-            idx += 1;
-            let run = gr.run();
-            let font = ctx.fonts.font(run.font());
-            let out = GlyphRun {
-                font,
-                size: run.font_size(),
-                coords: run
-                    .normalized_coords()
-                    .iter()
-                    .map(|c| c.to_bits() as f32 / 16384.0)
-                    .collect(),
-                glyphs: Arc::from(&glyphs[start..end]),
-                style: GlyphStyle::Fill,
-            };
-            cx.transform(Affine2::translate(0.0, baseline_y), |r| {
-                r.glyphs(out, paint);
-            });
-        }
+    for (idx, run) in shaped.runs().iter().enumerate() {
+        let (start, end) = runs[idx];
+        let font = ctx.fonts.font(run.font());
+        let out = GlyphRun {
+            font,
+            size: run.font_size(),
+            coords: run
+                .coords()
+                .iter()
+                .map(|bits| f32::from(*bits) / 16384.0)
+                .collect(),
+            glyphs: Arc::from(&glyphs[start..end]),
+            style: GlyphStyle::Fill,
+        };
+        cx.transform(Affine2::translate(0.0, baseline_y), |r| {
+            r.glyphs(out, paint);
+        });
     }
 }
 
