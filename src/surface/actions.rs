@@ -29,20 +29,29 @@ impl SurfaceShared {
                 .and_then(|clip| pollster::block_on(clip.text()).ok().flatten())
         };
         if let Some(text) = text {
-            let bracketed = self
-                .session
-                .terminal
-                .term
-                .lock()
-                .mode()
-                .contains(TermMode::BRACKETED_PASTE);
-            let unsafe_text = text.contains('\n') || text.contains('\r');
-            if unsafe_text && !bracketed && self.app.config(|c| c.paste_protection) {
-                self.session.pending_paste.set_from(Some(text.into()));
-                return;
-            }
-            self.paste_text(&text, bracketed);
+            let _ = self.paste_with_protection(&text);
         }
+    }
+
+    /// Already-read paste text → PTY or the paste-protection prompt.
+    /// Returns true when the prompt opened or the paste snapped the
+    /// viewport; plain PTY passthrough needs no immediate frame.
+    pub(super) fn paste_with_protection(&self, text: &str) -> bool {
+        let bracketed = self
+            .session
+            .terminal
+            .term
+            .lock()
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE);
+        let unsafe_text = text.contains('\n') || text.contains('\r');
+        if unsafe_text && !bracketed && self.app.config(|c| c.paste_protection) {
+            self.session
+                .pending_paste
+                .set_from(Some(text.to_owned().into()));
+            return true;
+        }
+        self.paste_text(text, bracketed)
     }
 
     /// Current CLIPBOARD contents (empty when the backend is absent).
@@ -83,11 +92,12 @@ impl SurfaceShared {
     }
 
     /// Write `text` to the PTY as a (possibly bracketed) paste.
-    pub(super) fn paste_text(&self, text: &str, bracketed: bool) {
+    /// Returns true when the paste snapped the viewport.
+    pub(super) fn paste_text(&self, text: &str, bracketed: bool) -> bool {
         // `toggle_readonly` — pastes are input too; the surface drops
         // them whole.
         if self.session.readonly.get() {
-            return;
+            return false;
         }
         let mut out = String::with_capacity(text.len() + 12);
         if bracketed {
@@ -105,7 +115,7 @@ impl SurfaceShared {
             out.push_str("\x1b[201~");
         }
         self.write(out.into_bytes());
-        self.snap_to_cursor_if_scrolled();
+        self.snap_to_cursor_if_scrolled()
     }
 
     /// Paste-protection overlay answer: write the stashed text

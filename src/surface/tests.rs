@@ -281,6 +281,98 @@ fn record_canvas_frame(
     }
 }
 
+struct InputFixture {
+    app: AppState,
+    session: Rc<crate::app::Session>,
+    canvas: MountedCanvas,
+}
+
+/// A surface with its PTY still deferred: input writes queue inside
+/// `Terminal`, so tests can observe exactly what the input path would
+/// write without depending on a spawned shell.
+fn surface_input_fixture() -> InputFixture {
+    use crate::app::Instance;
+
+    let app = AppState::new(None, None, Instance::new());
+    let session = app
+        .focused_session()
+        .expect("AppState::new spawns the first tab's session");
+    let surface = TermSurface::new(
+        session.clone(),
+        app.clone(),
+        Rc::new(RefCell::new(Palette::default())),
+        Rc::new(RefCell::new(parley::FontContext::new())),
+    );
+    let (canvas, _, _) = surface.into_canvas();
+    InputFixture {
+        app,
+        session,
+        canvas: mount_canvas_view(canvas),
+    }
+}
+
+#[test]
+fn paste_input_event_writes_text_to_pty() {
+    let fx = surface_input_fixture();
+    fx.canvas
+        .view
+        .input(&SurfaceInputEvent::Paste(Str::from("paste-alpha")));
+    assert_eq!(
+        fx.session.terminal.pending_input_bytes().as_slice(),
+        b"paste-alpha"
+    );
+}
+
+#[test]
+fn paste_input_event_wraps_bracketed_paste() {
+    let fx = surface_input_fixture();
+    {
+        let mut term = fx.session.terminal.term.lock();
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut *term, b"\x1b[?2004h");
+        assert!(term.mode().contains(TermMode::BRACKETED_PASTE));
+    }
+
+    fx.canvas
+        .view
+        .input(&SurfaceInputEvent::Paste(Str::from("bracketed")));
+    assert_eq!(
+        fx.session.terminal.pending_input_bytes().as_slice(),
+        b"\x1b[200~bracketed\x1b[201~"
+    );
+}
+
+#[test]
+fn paste_input_event_routes_multiline_to_protection() {
+    let fx = surface_input_fixture();
+    fx.app.cfg.borrow_mut().config.paste_protection = true;
+
+    fx.canvas
+        .view
+        .input(&SurfaceInputEvent::Paste(Str::from("one\ntwo")));
+    assert_eq!(
+        fx.session
+            .pending_paste
+            .snapshot()
+            .map(|text| text.to_string()),
+        Some("one\ntwo".to_string())
+    );
+    assert!(fx.session.terminal.pending_input_bytes().is_empty());
+
+    fx.canvas.view.input(&SurfaceInputEvent::Key {
+        pressed: true,
+        key: Key::Named(NamedKey::Enter),
+        code: Code::Enter,
+        modifiers: Modifiers::empty(),
+        repeat: false,
+    });
+    assert!(fx.session.pending_paste.snapshot().is_none());
+    assert_eq!(
+        fx.session.terminal.pending_input_bytes().as_slice(),
+        b"one\ntwo"
+    );
+}
+
 /// Binding a [`CanvasSession`] to a replacement engine's resources must
 /// seamlessly re-register the semantic `background-image` `ImageSource`.
 #[test]

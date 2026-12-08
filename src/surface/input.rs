@@ -1239,6 +1239,7 @@ impl InputState {
                     self.on_text(text.as_str())
                 }
             }
+            SurfaceInputEvent::Paste(text) => self.paste_with_protection(text.as_str()),
             SurfaceInputEvent::CompositionStart => {
                 if std::env::var_os("HYDROTERM_DEBUG_INPUT").is_some() {
                     log::debug!(target: "hydroterm::input", "ime start");
