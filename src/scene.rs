@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::{Term, TermMode};
-use alacritty_terminal::vte::ansi::{CursorShape, NamedColor, Rgb};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{RenderableCursor, Term, TermMode};
+use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, NamedColor, Rgb};
 use waterui::canvas::{
     Cap, Cx, Extend, Glyph, GlyphRun, GlyphStyle, ImagePattern, ImageSource, Layer,
     Line as CanvasLine, Path, Sampling, StrokeStyle,
@@ -303,14 +305,112 @@ pub struct CursorInfo {
     pub blinking: bool,
 }
 
-/// Cursor position/shape in viewport coords — for the IME caret reply.
-pub fn cursor_info(term: &Term<EventProxy>) -> CursorInfo {
-    let content = term.renderable_content();
-    CursorInfo {
-        shape: content.cursor.shape,
-        row: content.cursor.point.line.0 + content.display_offset as i32,
-        col: content.cursor.point.column.0,
-        blinking: term.cursor_style().blinking,
+/// Padding-extension facts derived from one visible row while the terminal
+/// was locked. Keeping these beside the cells preserves the exact row state
+/// of this frame without giving the painter access to the live grid.
+#[derive(Clone, Copy)]
+pub(crate) struct RowMeta {
+    pub(crate) prompt: bool,
+    pub(crate) powerline: bool,
+}
+
+/// One consistent frame of terminal state, copied under a short terminal-lock
+/// hold. Everything the canvas pass colors, shapes, records, or reports to
+/// accessibility comes from this owned value; the terminal itself is unlocked
+/// before any of that work starts.
+pub(crate) struct TermSnapshot {
+    /// Visible rows in viewport order, each one grid column per entry. Extra
+    /// cell storage is reference-counted immutable data, so cloning a cell is
+    /// normally a fixed-size copy and rarely an atomic refcount increment.
+    pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) num_cols: usize,
+    pub(crate) row_meta: Vec<RowMeta>,
+    pub(crate) selection: Option<SelectionRange>,
+    pub(crate) cursor: RenderableCursor,
+    pub(crate) cursor_style: CursorStyle,
+    pub(crate) display_offset: usize,
+    pub(crate) history_size: usize,
+    pub(crate) screen_lines: usize,
+    pub(crate) columns: usize,
+    pub(crate) mode: TermMode,
+    pub(crate) colors: Colors,
+    /// Cursor-cell attributes for the inspector overlay.
+    pub(crate) cursor_cell: Cell,
+    /// The accessibility text previously extracted after drawing; taking it
+    /// in the same capture keeps it frame-consistent and avoids a second lock.
+    pub(crate) accessibility_value: String,
+}
+
+impl TermSnapshot {
+    /// Copy the renderable terminal state. This is deliberately a raw viewport
+    /// copy: no palette resolution, text extraction, shaping, or scene
+    /// recording happens here.
+    pub(crate) fn capture(term: &Term<EventProxy>) -> Self {
+        let content = term.renderable_content();
+        let grid = term.grid();
+        let columns = grid.columns();
+        let screen_lines = grid.screen_lines();
+        let history_size = grid.history_size();
+        let display_offset = content.display_offset;
+
+        let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(screen_lines);
+        let mut row_meta = Vec::with_capacity(screen_lines);
+        let mut num_cols = 0_usize;
+        for indexed in content.display_iter {
+            let point = indexed.point;
+            let cell = indexed.cell;
+            let row_idx = (point.line.0 + display_offset as i32) as usize;
+            if rows.len() <= row_idx {
+                rows.resize_with(row_idx + 1, Vec::new);
+                row_meta.resize(
+                    row_idx + 1,
+                    RowMeta {
+                        prompt: false,
+                        powerline: false,
+                    },
+                );
+            }
+            num_cols = num_cols.max(point.column.0 + 1);
+            let meta = &mut row_meta[row_idx];
+            meta.prompt |= crate::terminal::cell_has_prompt_mark(cell);
+            meta.powerline |= ('\u{e0b0}'..='\u{e0bf}').contains(&cell.c);
+            rows[row_idx].push(cell.clone());
+        }
+
+        let bottom = screen_lines as i32 - 1;
+        let start = bottom.saturating_sub(5).max(-(history_size as i32));
+        let accessibility_value = term.bounds_to_string(
+            Point::new(Line(start), Column(0)),
+            Point::new(Line(bottom), grid.last_column()),
+        );
+        let cursor_cell = grid[grid.cursor.point].clone();
+
+        Self {
+            rows,
+            num_cols,
+            row_meta,
+            selection: content.selection,
+            cursor: content.cursor,
+            cursor_style: term.cursor_style(),
+            display_offset,
+            history_size,
+            screen_lines,
+            columns,
+            mode: content.mode,
+            colors: *content.colors,
+            cursor_cell,
+            accessibility_value,
+        }
+    }
+
+    /// Cursor position/shape in viewport coordinates.
+    pub(crate) fn cursor_info(&self, blinking: bool) -> CursorInfo {
+        CursorInfo {
+            shape: self.cursor.shape,
+            row: self.cursor.point.line.0 + self.display_offset as i32,
+            col: self.cursor.point.column.0,
+            blinking,
+        }
     }
 }
 
@@ -321,136 +421,127 @@ struct Grid {
     num_cols: usize,
 }
 
-fn harvest(term: &Term<EventProxy>, ctx: &DrawContext<'_>) -> (Grid, CursorInfo) {
-    let content = term.renderable_content();
+fn harvest(snapshot: &TermSnapshot, ctx: &DrawContext<'_>) -> (Grid, CursorInfo) {
     let palette = ctx.palette;
-    let colors = content.colors;
+    let colors = &snapshot.colors;
 
-    let cursor = content.cursor;
-    let mut cursor_style = term.cursor_style();
+    let cursor = snapshot.cursor;
+    let mut cursor_style = snapshot.cursor_style;
     if let Some(blink) = ctx.cursor_blink {
         cursor_style.blinking = blink;
     }
     let show_block = matches!(cursor.shape, CursorShape::Block)
         && ctx.focused
         && (ctx.blink_on || !cursor_style.blinking);
-    let cursor_info = CursorInfo {
-        shape: cursor.shape,
-        row: cursor.point.line.0 + content.display_offset as i32,
-        col: cursor.point.column.0,
-        blinking: cursor_style.blinking,
-    };
+    let cursor_info = snapshot.cursor_info(cursor_style.blinking);
 
-    let mut grid = Grid {
-        rows: Vec::new(),
-        num_cols: 0,
-    };
+    let mut rows = Vec::with_capacity(snapshot.rows.len());
+    for (row_idx, cells) in snapshot.rows.iter().enumerate() {
+        let grid_line = row_idx as i32 - snapshot.display_offset as i32;
+        let mut row = Vec::with_capacity(cells.len());
+        for (col, cell) in cells.iter().enumerate() {
+            let point = Point::new(Line(grid_line), Column(col));
+            let is_sel = snapshot
+                .selection
+                .as_ref()
+                .is_some_and(|s| in_selection(point, s));
+            let is_cursor = show_block
+                && point.line == cursor.point.line
+                && point.column == cursor.point.column;
 
-    for indexed in content.display_iter {
-        let p = indexed.point;
-        let cell = indexed.cell;
-        let row_i = p.line.0 + content.display_offset as i32;
-        let row_idx = row_i as usize;
-
-        if grid.rows.len() <= row_idx {
-            grid.rows.resize_with(row_idx + 1, Vec::new);
-        }
-        grid.num_cols = grid.num_cols.max(p.column.0 + 1);
-        let row = &mut grid.rows[row_idx];
-
-        let is_sel = content
-            .selection
-            .as_ref()
-            .is_some_and(|s| in_selection(p, s));
-        let is_cursor =
-            show_block && p.line == cursor.point.line && p.column == cursor.point.column;
-
-        let pair = palette.resolve(
-            colors,
-            cell.fg,
-            cell.bg,
-            cell.flags,
-            ctx.bold_color,
-            ctx.min_contrast,
-            ctx.faint_opacity,
-        );
-        let (mut fg, mut bg) = (pair.fg, pair.bg);
-        if cell.flags.contains(Flags::HIDDEN) {
-            fg = bg;
-        }
-        // `search-foreground`/`search-selected-foreground` recolor the
-        // matched glyph — Ghostty defaults them to black on the
-        // golden/peach fills below; `cell-*` resolves against the
-        // cell's own colors. Selection/cursor overrides still win.
-        {
-            let col = p.column.0;
-            let in_active = ctx
-                .search_active
-                .iter()
-                .any(|&(c0, c1, r)| r == row_idx && col >= c0 && col < c1);
-            let in_match = in_active
-                || ctx
-                    .search_matches
-                    .iter()
-                    .any(|&(c0, c1, r)| r == row_idx && col >= c0 && col < c1);
-            if in_match {
-                let spec = if in_active {
-                    ctx.search_colors.selected_foreground
-                } else {
-                    ctx.search_colors.foreground
-                };
-                fg = spec
-                    .map(|s| s.resolve(fg, bg))
-                    .unwrap_or(SearchColors::BLACK);
-            }
-        }
-        if is_sel {
-            // Reference semantics: `selection-invert-fg-bg` always swaps;
-            // otherwise each channel takes its configured color or inverts
-            // the opposite channel — so the default is always readable.
-            let (of, ob) = (fg, bg);
-            if ctx.selection_invert {
-                fg = ob;
-                bg = of;
-            } else {
-                fg = palette.selection_fg.unwrap_or(ob);
-                bg = palette.selection_bg.unwrap_or(of);
-            }
-        }
-        if is_cursor {
-            let (of, ob) = (fg, bg);
-            // `cursor-text` wins, then `cursor-invert-fg-bg`'s swap;
-            // neither = the glyph keeps its own fg under the block.
-            // `cell-*` values resolve against the cell's own colors.
-            if let Some(ct) = ctx.cursor_text {
-                fg = ct.resolve(of, ob);
-            } else if ctx.cursor_invert_fg_bg {
+            let pair = palette.resolve(
+                colors,
+                cell.fg,
+                cell.bg,
+                cell.flags,
+                ctx.bold_color,
+                ctx.min_contrast,
+                ctx.faint_opacity,
+            );
+            let (mut fg, mut bg) = (pair.fg, pair.bg);
+            if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg;
             }
-            let cc = ctx
-                .cursor_color
-                .map(|s| s.resolve(of, ob))
-                .unwrap_or_else(|| palette.named(colors, NamedColor::Cursor));
-            bg = if ctx.cursor_opacity < 1.0 {
-                lerp_rgb(bg, cc, ctx.cursor_opacity)
-            } else {
-                cc
-            };
-        }
+            // `search-foreground`/`search-selected-foreground` recolor the
+            // matched glyph — Ghostty defaults them to black on the
+            // golden/peach fills below; `cell-*` resolves against the
+            // cell's own colors. Selection/cursor overrides still win.
+            {
+                let in_active = ctx
+                    .search_active
+                    .iter()
+                    .any(|&(c0, c1, r)| r == row_idx && col >= c0 && col < c1);
+                let in_match = in_active
+                    || ctx
+                        .search_matches
+                        .iter()
+                        .any(|&(c0, c1, r)| r == row_idx && col >= c0 && col < c1);
+                if in_match {
+                    let spec = if in_active {
+                        ctx.search_colors.selected_foreground
+                    } else {
+                        ctx.search_colors.foreground
+                    };
+                    fg = spec
+                        .map(|s| s.resolve(fg, bg))
+                        .unwrap_or(SearchColors::BLACK);
+                }
+            }
+            if is_sel {
+                // Reference semantics: `selection-invert-fg-bg` always swaps;
+                // otherwise each channel takes its configured color or inverts
+                // the opposite channel — so the default is always readable.
+                let (of, ob) = (fg, bg);
+                if ctx.selection_invert {
+                    fg = ob;
+                    bg = of;
+                } else {
+                    fg = palette.selection_fg.unwrap_or(ob);
+                    bg = palette.selection_bg.unwrap_or(of);
+                }
+            }
+            if is_cursor {
+                let (of, ob) = (fg, bg);
+                // `cursor-text` wins, then `cursor-invert-fg-bg`'s swap;
+                // neither = the glyph keeps its own fg under the block.
+                // `cell-*` values resolve against the cell's own colors.
+                if let Some(ct) = ctx.cursor_text {
+                    fg = ct.resolve(of, ob);
+                } else if ctx.cursor_invert_fg_bg {
+                    fg = bg;
+                }
+                let cc = ctx
+                    .cursor_color
+                    .map(|s| s.resolve(of, ob))
+                    .unwrap_or_else(|| palette.named(colors, NamedColor::Cursor));
+                bg = if ctx.cursor_opacity < 1.0 {
+                    lerp_rgb(bg, cc, ctx.cursor_opacity)
+                } else {
+                    cc
+                };
+            }
 
-        row.push(CellData {
-            text: cell_text(cell),
-            style: StyleKey {
-                fg,
-                bg,
-                bold: cell.flags.contains(Flags::BOLD),
-                italic: cell.flags.contains(Flags::ITALIC),
-                deco: deco_bits(cell, ctx.link_osc8),
-                ul_color: cell.underline_color().map(|c| palette.lookup(colors, c)),
-            },
-        });
+            row.push(CellData {
+                text: cell_text(cell),
+                style: StyleKey {
+                    fg,
+                    bg,
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    deco: deco_bits(cell, ctx.link_osc8),
+                    ul_color: cell.underline_color().map(|c| palette.lookup(colors, c)),
+                },
+            });
+        }
+        rows.push(row);
     }
-    (grid, cursor_info)
+    (
+        Grid {
+            rows,
+            num_cols: snapshot.num_cols,
+        },
+        cursor_info,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -507,7 +598,7 @@ fn style_runs(row: &[CellData], break_cell: Option<usize>) -> Vec<(usize, usize,
     runs
 }
 
-/// Draw one frame into `cx`. `term` stays locked by the caller.
+/// Draw one frame into `cx` from an owned terminal snapshot.
 #[allow(clippy::too_many_lines)]
 /// Draw the terminal grid. `underlay`, when given, paints between the cell
 /// backgrounds/highlights and the text layer — used for z<0 kitty images.
@@ -515,15 +606,15 @@ fn style_runs(row: &[CellData], break_cell: Option<usize>) -> Vec<(usize, usize,
 /// visible viewport, its `(rect, resolved_color)` for custom shaders (#54).
 pub fn draw_term(
     cx: &mut Cx,
-    term: &Term<EventProxy>,
+    snapshot: &TermSnapshot,
     ctx: &mut DrawContext<'_>,
     underlay: &mut dyn FnMut(&mut Cx),
 ) -> (CursorInfo, Option<(UiRect, Rgb)>) {
     let m = ctx.fonts.metrics;
     let (cw, ch, padx, pady) = (m.cell_w, m.cell_h, ctx.pad_x, ctx.pad_y);
 
-    let (grid, cursor) = harvest(term, ctx);
-    let mode = *term.mode();
+    let (grid, cursor) = harvest(snapshot, ctx);
+    let mode = snapshot.mode;
     let palette = ctx.palette;
 
     // -- Background fill ---------------------------------------------------
@@ -578,7 +669,7 @@ pub fn draw_term(
 
     // -- `window-padding-color`: edge colors extended into the padding --
     if ctx.pad_mode != crate::config::WindowPaddingColor::Background {
-        paint_pad_extend(cx, term, &grid, theme_bg, ctx);
+        paint_pad_extend(cx, snapshot, &grid, theme_bg, ctx);
     }
 
     // -- Search highlights --------------------------------------------------
@@ -1126,13 +1217,6 @@ fn draw_scrollbar(cx: &mut Cx, ctx: &DrawContext<'_>) {
 // `window-padding-color`: edge cell colors extended into the padding
 // ---------------------------------------------------------------------------
 
-/// Perfect-fit powerline range (nerd-font triangles/arrows) — a row
-/// containing one skips vertical padding extension on the primary
-/// screen, like the reference's powerline veto.
-fn has_powerline(grid: &alacritty_terminal::grid::Grid<Cell>, cols: usize, line: i32) -> bool {
-    (0..cols).any(|c| ('\u{e0b0}'..='\u{e0bf}').contains(&grid[Line(line)][Column(c)].c))
-}
-
 /// May the vertical (top/bottom) padding bands take the nearest row's
 /// color? `background` never extends; `extend-always` always does;
 /// `extend` vetoes on the primary screen when the nearest row has any
@@ -1158,16 +1242,15 @@ pub(crate) fn pad_vertical_ok(
 /// (`window-padding-color = extend|extend-always`).
 fn paint_pad_extend(
     cx: &mut Cx,
-    term: &Term<EventProxy>,
+    snapshot: &TermSnapshot,
     grid: &Grid,
     theme_bg: Rgb,
     ctx: &DrawContext<'_>,
 ) {
     let m = ctx.fonts.metrics;
     let (cw, ch, padx, pady) = (m.cell_w, m.cell_h, ctx.pad_x, ctx.pad_y);
-    let alt = term.mode().contains(TermMode::ALT_SCREEN);
-    let display_offset = term.grid().display_offset() as i32;
-    let cols = term.grid().columns();
+    let alt = snapshot.mode.contains(TermMode::ALT_SCREEN);
+    let cols = snapshot.columns;
 
     // Side strips: each row takes its edge cell's background.
     let grid_right = col_x(padx, cw, grid.num_cols);
@@ -1213,12 +1296,15 @@ fn paint_pad_extend(
         if row.is_empty() {
             continue;
         }
-        let line = row_i as i32 - display_offset;
         let has_default = style_runs(row, None)
             .iter()
             .any(|(_, _, s)| s.bg == theme_bg);
-        let is_prompt = crate::terminal::row_has_mark(term.grid(), cols, line);
-        let powerline = has_powerline(term.grid(), cols, line);
+        let meta = snapshot.row_meta.get(row_i).copied().unwrap_or(RowMeta {
+            prompt: false,
+            powerline: false,
+        });
+        let is_prompt = meta.prompt;
+        let powerline = meta.powerline;
         if !pad_vertical_ok(ctx.pad_mode, alt, has_default, is_prompt, powerline) {
             continue;
         }
