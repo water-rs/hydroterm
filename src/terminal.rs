@@ -2910,7 +2910,30 @@ mod tests {
             },
         )
         .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        // `Exit` is emitted only after the child-exit arm has already run the
+        // drain-on-exit read, so it is the test's readiness signal. The deadline
+        // is only a brokenness bound; process startup and CI scheduling latency
+        // are not part of the behavior under test.
+        let events = terminal.events.lock().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut child_exit = false;
+        let mut exited = false;
+        while !exited {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match events.recv_timeout(remaining) {
+                Ok(TermEvent::ChildExit(_)) => child_exit = true,
+                Ok(TermEvent::Exit) => exited = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        drop(events);
+        assert!(child_exit, "child-exit event missing");
+        assert!(exited, "terminal exit event missing");
+
         let text = {
             let t = terminal.term.lock();
             (0..24)
@@ -2920,13 +2943,7 @@ mod tests {
         };
         assert!(
             text.contains("WAITMARK_DRAIN"),
-            "drained output missing:\n{text}"
-        );
-        let evs: Vec<TermEvent> = terminal.events.lock().unwrap().try_iter().collect();
-        assert!(
-            evs.iter()
-                .any(|e| matches!(e, TermEvent::ChildExit(_) | TermEvent::Exit)),
-            "exit events missing"
+            "drained output missing after terminal exit:\n{text}"
         );
     }
 

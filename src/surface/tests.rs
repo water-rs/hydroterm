@@ -662,25 +662,141 @@ fn input_driven_frame_bump_does_not_reenter_borrowed_state() {
     record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
 }
 
-/// Regression test for water-rs/hydroterm#78: a sustained output flood must
-/// not let canvas recording hold the terminal lock across color resolution
-/// and shaping. The canvas is pumped directly through the production
-/// recording path while a real PTY writes continuously. An independent probe
-/// measures how long the real terminal lock stays unavailable and watches the
-/// persistent mode bit enabled after the shell reads test input, so neither
-/// measurement is quantized by the frame loop itself.
+/// Regression test for water-rs/hydroterm#78: canvas shaping must not own
+/// the terminal lock. The font provider is the exact boundary where the old
+/// architecture performed expensive work inside its render critical section:
+/// `shape_request` runs while recording the canvas. Probing the terminal lock
+/// there is deterministic — in the old architecture the same thread already
+/// owns the lock, while the snapshot architecture has released it after
+/// copying the frame state.
+#[test]
+fn canvas_shaping_does_not_own_terminal_lock() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use waterui_graphics::backend::draw::Instant as FrameInstant;
+
+    type TerminalLock = alacritty_terminal::sync::FairMutex<Term<crate::terminal::EventProxy>>;
+
+    struct LockProbeFontProvider {
+        inner: waterui_text::FontCollection,
+        terminal: std::sync::Arc<TerminalLock>,
+        enabled: std::sync::Arc<AtomicBool>,
+        attempts: std::sync::Arc<AtomicUsize>,
+        acquired: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl waterui_text::FontProvider for LockProbeFontProvider {
+        fn has_family(&self, family: &str) -> bool {
+            self.inner.has_family(family)
+        }
+
+        fn families(&self) -> Vec<Str> {
+            self.inner.families()
+        }
+
+        fn faces(&self, family: &str) -> Vec<waterui_text::FontFace> {
+            self.inner.faces(family)
+        }
+
+        fn shape_request(
+            &self,
+            request: &waterui_text::ShapeRequest<'_>,
+        ) -> waterui_text::ShapedText {
+            if self.enabled.load(Ordering::Relaxed) && request.text().contains('中') {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                if let Some(term) = self.terminal.try_lock_unfair() {
+                    self.acquired.fetch_add(1, Ordering::Relaxed);
+                    drop(term);
+                }
+            }
+            self.inner.shape_request(request)
+        }
+
+        fn identity(&self) -> usize {
+            self.inner.identity()
+        }
+    }
+
+    // An idle shell keeps the PTY parser out of the probe: a failed try-lock
+    // can then mean only that the frame itself still owns the terminal.
+    let command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "while IFS= read -r line; do :; done".to_string(),
+    ];
+    let fx = limited_fixtures_command(Some(command));
+    let session = fx.session.clone();
+    let enabled = std::sync::Arc::new(AtomicBool::new(false));
+    let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let acquired = std::sync::Arc::new(AtomicUsize::new(0));
+    let inner = crate::fonts::test_font_collection();
+    let fonts = waterui_text::FontCollection::from_provider(LockProbeFontProvider {
+        inner,
+        terminal: std::sync::Arc::clone(&session.terminal.term),
+        enabled: std::sync::Arc::clone(&enabled),
+        attempts: std::sync::Arc::clone(&attempts),
+        acquired: std::sync::Arc::clone(&acquired),
+    });
+    let surface = TermSurface::new(
+        session.clone(),
+        fx.app.clone(),
+        Rc::new(RefCell::new(Palette::default())),
+        fonts,
+    );
+    let frame_tick = surface.frame_tick.clone();
+    let (canvas, _, _) = surface.into_canvas();
+    let mut view = mount_canvas_view(canvas);
+
+    // The first frame spawns the deferred PTY at the real grid size.
+    record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
+
+    // Fill the viewport with styled wide/combining text directly through the
+    // terminal state machine. This keeps the probe independent of PTY parser
+    // scheduling while preserving the expensive rows the regression stressed.
+    let text_line = "中文漢字日本語カナ한국어😀e\u{301}";
+    let mut bytes = String::new();
+    for _ in 0..24 {
+        bytes.push_str("\x1b[1;31m");
+        bytes.push_str(text_line);
+        bytes.push_str("\x1b[3;32m");
+        bytes.push_str(text_line);
+        bytes.push_str("\x1b[0m\r\n");
+    }
+    {
+        let mut term = session.terminal.term.lock();
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut *term, bytes.as_bytes());
+    }
+
+    // Pay font fallback discovery once with the probe disabled, then measure
+    // a frame whose shaping starts from the same terminal contents.
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    present_canvas_frame(&mut view, &fx.resources, 800.0, 600.0, FrameInstant::now());
+    enabled.store(true, Ordering::Relaxed);
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    present_canvas_frame(&mut view, &fx.resources, 800.0, 600.0, FrameInstant::now());
+    enabled.store(false, Ordering::Relaxed);
+    session.terminal.shutdown();
+
+    let attempts = attempts.load(Ordering::Relaxed);
+    let acquired = acquired.load(Ordering::Relaxed);
+    assert!(attempts > 0, "the measured frame shaped no terminal text");
+    assert_eq!(
+        acquired, attempts,
+        "shaping ran while the terminal lock was owned: acquired {acquired} of {attempts} probes"
+    );
+}
+
+/// Sustained PTY output must not strand input behind the parser/render
+/// pipeline. The shell flips bracketed-paste mode only after it reads the
+/// marker, making the observation a terminal-state result rather than a
+/// frame-loop or wall-clock proxy. Frame cost is reported as diagnostics:
+/// viewport shaping is intentionally uncached and its cost depends on the
+/// host font stack, so it is not the regression oracle.
 #[test]
 fn output_flood_keeps_frames_and_input_responsive() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use waterui_graphics::backend::draw::Instant as FrameInstant;
 
-    // Mixed CJK text forces real script/font fallback shaping, and the
-    // alternating SGR runs prevent the row from collapsing into one trivial
-    // monochrome run. Repetition is still expensive: hydroterm deliberately
-    // shapes every painted row rather than caching terminal text. That makes
-    // this a worst-case render-critical-section stressor; the regression
-    // oracle is lock availability rather than pretending the shaping itself
-    // is free under either architecture.
     let flood_line = "中文漢字日本語カナ한국어😀e\u{301}".repeat(2);
     let command = vec![
         "/bin/sh".to_string(),
@@ -704,54 +820,38 @@ fn output_flood_keeps_frames_and_input_responsive() {
     // The first frame spawns the deferred PTY at the real grid size.
     record_canvas_frame(&mut view, &fx.resources, 800.0, 600.0);
 
+    let input_deadline = Duration::from_millis(1000);
+    // Let the flood reach the grid and pay one-time font fallback discovery
+    // before measurement. The assertion below is terminal-state driven; this
+    // warm-up only keeps startup work out of the diagnostics.
+    std::thread::sleep(Duration::from_millis(100));
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    present_canvas_frame(&mut view, &fx.resources, 800.0, 600.0, FrameInstant::now());
+
+    let input_started = Instant::now();
+    session.terminal.write(b"flood-input-marker\n".to_vec());
     let stop_probe = std::sync::Arc::new(AtomicBool::new(false));
-    let probe_report =
-        std::sync::Arc::new(std::sync::Mutex::new((Duration::ZERO, None::<Duration>)));
-    let input_written = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let input_latency = std::sync::Arc::new(std::sync::Mutex::new(None::<Duration>));
     let probe = {
         let terminal = std::sync::Arc::clone(&session.terminal.term);
         let stop = std::sync::Arc::clone(&stop_probe);
-        let report = std::sync::Arc::clone(&probe_report);
-        let input_written = std::sync::Arc::clone(&input_written);
+        let input_latency = std::sync::Arc::clone(&input_latency);
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let wait_started = Instant::now();
-                let term = terminal.lock();
-                let lock_wait = wait_started.elapsed();
-                let wrote = *input_written.lock().unwrap();
-                let latency = wrote.and_then(|wrote| {
-                    term.mode()
-                        .contains(TermMode::BRACKETED_PASTE)
-                        .then(|| wrote.elapsed())
-                });
-                drop(term);
-
-                let mut report = report.lock().unwrap();
-                report.0 = report.0.max(lock_wait);
-                if report.1.is_none() {
-                    report.1 = latency;
+                let paste_enabled = {
+                    let term = terminal.lock();
+                    term.mode().contains(TermMode::BRACKETED_PASTE)
+                };
+                if paste_enabled {
+                    *input_latency.lock().unwrap() = Some(input_started.elapsed());
+                    break;
                 }
-                drop(report);
                 std::thread::sleep(Duration::from_millis(5));
             }
         })
     };
 
     let run_for = Duration::from_millis(1500);
-    let lock_deadline = Duration::from_millis(25);
-    let input_deadline = Duration::from_millis(1000);
-    // Let the flood reach the grid and pay one-time font fallback discovery
-    // before measurement. The regression under test is steady-state lock
-    // ownership, not the first-use cost of enumerating fallback fonts.
-    std::thread::sleep(Duration::from_millis(100));
-    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
-    present_canvas_frame(&mut view, &fx.resources, 800.0, 600.0, FrameInstant::now());
-
-    // The write is independent of frame progress: a frozen render loop must
-    // not be able to prevent the input probe from starting.
-    *input_written.lock().unwrap() = Some(Instant::now());
-    session.terminal.write(b"flood-input-marker\n".to_vec());
-
     let mut frames = 0_u32;
     let mut max_frame_gap = Duration::ZERO;
     let started = Instant::now();
@@ -765,25 +865,17 @@ fn output_flood_keeps_frames_and_input_responsive() {
     }
 
     stop_probe.store(true, Ordering::Relaxed);
-    probe.join().expect("terminal-lock probe panicked");
-    let (max_lock_wait, input_latency) = *probe_report.lock().unwrap();
+    probe.join().expect("terminal input probe panicked");
+    let input_latency = *input_latency.lock().unwrap();
     session.terminal.shutdown();
     eprintln!(
-        "flood regression: {frames} frames, max frame gap {max_frame_gap:?}, max terminal-lock wait {max_lock_wait:?}, input latency {input_latency:?}"
-    );
-    assert!(frames >= 3, "too few frames were recorded: {frames}");
-    assert!(
-        max_lock_wait < lock_deadline,
-        "terminal lock stayed unavailable for {max_lock_wait:?} during the output flood"
+        "flood regression: {frames} frames, max frame gap {max_frame_gap:?}, input latency {input_latency:?}"
     );
     let latency = input_latency.expect("input never reached the shell during the output flood");
     assert!(
         latency < input_deadline,
         "input took {latency:?} during the output flood"
     );
-    // The frame gap is reported rather than asserted: it includes viewport-
-    // bounded shaping cost in both architectures, whereas the regression is
-    // that the old architecture performs that work while owning the terminal.
 }
 
 // -- framework clock scheduling -------------------------------------------
