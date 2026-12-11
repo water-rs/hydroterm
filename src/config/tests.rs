@@ -1800,4 +1800,52 @@ mod key_table_tests {
         assert_eq!(cfg.middle_click_action, MiddleClickAction::PrimaryPaste);
         assert_eq!(cfg.right_click_action, RightClickAction::ContextMenu);
     }
+
+    #[test]
+    fn macos_option_as_alt_parses_and_matches_held_keys() {
+        use std::collections::HashSet;
+
+        let (defaults, errs) = AppConfig::parse("");
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(defaults.macos_option_as_alt, MacosOptionAsAlt::False);
+
+        for (value, want) in [
+            ("false", MacosOptionAsAlt::False),
+            ("true", MacosOptionAsAlt::True),
+            ("left", MacosOptionAsAlt::Left),
+            ("right", MacosOptionAsAlt::Right),
+        ] {
+            let (cfg, errs) = AppConfig::parse(&format!("macos-option-as-alt = {value}"));
+            assert!(errs.is_empty(), "{value}: {errs:?}");
+            assert_eq!(cfg.macos_option_as_alt, want, "{value}");
+        }
+        let (_, errs) = AppConfig::parse("macos-option-as-alt = bogus");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+
+        let left = HashSet::from([Code::AltLeft]);
+        let right = HashSet::from([Code::AltRight]);
+        let none = HashSet::new();
+
+        assert!(!MacosOptionAsAlt::False.matches_held(&left));
+        assert!(!MacosOptionAsAlt::False.matches_held(&right));
+        assert!(MacosOptionAsAlt::True.matches_held(&left));
+        assert!(MacosOptionAsAlt::True.matches_held(&right));
+        assert!(MacosOptionAsAlt::True.matches_held(&none));
+        assert!(MacosOptionAsAlt::Left.matches_held(&left));
+        assert!(!MacosOptionAsAlt::Left.matches_held(&right));
+        assert!(!MacosOptionAsAlt::Left.matches_held(&none));
+        assert!(!MacosOptionAsAlt::Right.matches_held(&left));
+        assert!(MacosOptionAsAlt::Right.matches_held(&right));
+        assert!(!MacosOptionAsAlt::Right.matches_held(&none));
+    }
+
+    #[test]
+    fn open_link_modifier_defaults_by_platform() {
+        let cfg = AppConfig::default();
+        if cfg!(target_os = "macos") {
+            assert_eq!(cfg.open_link_modifier, LinkMod::Super);
+        } else {
+            assert_eq!(cfg.open_link_modifier, LinkMod::Ctrl);
+        }
+    }
 }

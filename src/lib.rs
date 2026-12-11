@@ -160,62 +160,62 @@ pub fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
     app
 }
 
-/// The macOS menu bar — `App::menu_bar` resolves once; hydrolysis arms
-/// each command's shortcut on the app-scoped registry and renders the
-/// menus on `NSApp.mainMenu`. Dispatch mirrors the keybinds: the
-/// frontmost window (the pane last focused) takes window-scoped
-/// commands, the root state takes app-level ones — `menu_dispatch`
-/// makes New Window / Toggle Quick Terminal / Quit work with zero
-/// windows. The handlers take `AppState` from `App::state(&state)`.
+/// The macOS menu bar — `App::menu_bar` resolves once; hydrolysis always
+/// installs the standard App, Edit, and Window menus and appends the menus
+/// declared here. Each shortcut comes from `keys::default_action_shortcut` so
+/// menu equivalents stay in sync with `src/keys.rs`, and binding both `⌘W`
+/// (`Close Pane`) and `⇧⌘W` (`Close Window`) avoids conflicting with the
+/// standard `Window -> Close` chord. Dispatch mirrors the keybinds: the
+/// frontmost window (the pane last focused) takes window-scoped commands, the
+/// root state takes app-level ones — `menu_dispatch` makes New Window /
+/// Toggle Quick Terminal / Quit work with zero windows.
 #[cfg(target_os = "macos")]
 fn menus() -> impl MenuBarView {
-    use crate::keys::TermAction;
-    let cmd = |label: &'static str, shortcut: Shortcut, action: TermAction| {
-        label
-            .command()
-            .action(move |root: app::AppState| {
+    use crate::keys::{TermAction, default_action_shortcut};
+    let item = |label: &'static str, action: TermAction| -> MenuItem {
+        let mut command = label.command().action({
+            let action = action.clone();
+            move |root: app::AppState| {
                 root.menu_dispatch(action.clone());
-            })
-            .shortcut(shortcut)
+            }
+        });
+        if let Some(shortcut) = default_action_shortcut(&action) {
+            command = command.shortcut(shortcut);
+        }
+        command.into()
     };
     (
         Menu::new(
             "File",
-            (
-                cmd(
-                    "New Window",
-                    Shortcut::new('n').command(),
-                    TermAction::NewWindow,
-                ),
-                cmd("New Tab", Shortcut::new('t').command(), TermAction::NewTab),
-                cmd(
-                    "Close",
-                    Shortcut::new('w').command(),
-                    TermAction::CloseSurface,
-                ),
-            ),
-        ),
-        Menu::new(
-            "Edit",
-            (
-                cmd("Copy", Shortcut::new('c').command(), TermAction::Copy),
-                cmd("Paste", Shortcut::new('v').command(), TermAction::Paste),
-            ),
+            [
+                item("New Window", TermAction::NewWindow),
+                item("New Tab", TermAction::NewTab),
+                MenuItem::Divider,
+                item("Split Right", TermAction::SplitRight),
+                item("Split Down", TermAction::SplitDown),
+                MenuItem::Divider,
+                item("Close Pane", TermAction::CloseSurface),
+                item("Close Tab", TermAction::CloseTab),
+                item("Close Window", TermAction::CloseWindow),
+                MenuItem::Divider,
+                item("Settings…", TermAction::Settings),
+                item("Open Configuration", TermAction::OpenConfig),
+                item("Reload Configuration", TermAction::ReloadConfig),
+            ],
         ),
         Menu::new(
             "View",
-            (
-                "Toggle Quick Terminal"
-                    .command()
-                    .action(move |root: app::AppState| {
-                        root.menu_dispatch(TermAction::ToggleQuickTerminal);
-                    }),
-                cmd(
-                    "Command Palette",
-                    Shortcut::new('p').command().shift(),
-                    TermAction::Palette,
-                ),
-            ),
+            [
+                item("Find…", TermAction::StartSearch),
+                item("Clear Scrollback", TermAction::ClearScreen),
+                MenuItem::Divider,
+                item("Increase Font Size", TermAction::IncreaseFontSize(1)),
+                item("Decrease Font Size", TermAction::DecreaseFontSize(1)),
+                item("Reset Font Size", TermAction::FontReset),
+                MenuItem::Divider,
+                item("Command Palette…", TermAction::Palette),
+                item("Toggle Quick Terminal", TermAction::ToggleQuickTerminal),
+            ],
         ),
     )
 }
@@ -267,4 +267,73 @@ pub fn run() {
             std::rc::Rc::new(material_style()) as std::rc::Rc<dyn hydrolysis::Style>,
         )
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_menu_tests {
+    use super::*;
+    use crate::keys::action_chord;
+    use keyboard_types::Modifiers;
+    use waterui::component::menu::{ResolvedMenuItem, resolve_menu_bar_items};
+
+    #[test]
+    fn menus_omit_duplicate_edit_and_match_keybindings() {
+        let env = Environment::new();
+        let resolved = resolve_menu_bar_items::<_, AnyView>(&menus().into_menus(), &env).snapshot();
+        let titles: Vec<String> = resolved
+            .iter()
+            .filter_map(|item| match item {
+                ResolvedMenuItem::Menu(menu) => {
+                    Some(menu.label().content().snapshot().to_plain().to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, vec!["File", "View"]);
+        assert!(
+            !titles.iter().any(|t| t == "Edit"),
+            "Edit menu is already provided by Hydrolysis's standard macOS menu bar"
+        );
+        // Binding both Cmd+W (Close Pane) and Cmd+Shift+W (Close Window)
+        // clears the chord on the standard Window -> Close item.
+        assert_eq!(ResolvedMenuItem::close_window_chord(&resolved), None);
+
+        for item in &resolved {
+            let ResolvedMenuItem::Menu(menu) = item else {
+                continue;
+            };
+            for child in menu.items().snapshot() {
+                if let ResolvedMenuItem::Command(cmd) = child {
+                    assert!(
+                        cmd.allowed_in_macos_menu_bar(),
+                        "menu command {} uses a reserved macOS chord",
+                        cmd.label().content().snapshot().to_plain()
+                    );
+                    if let Some(shortcut) = cmd.shortcut() {
+                        let raw = shortcut.modifiers();
+                        let mut mods = Modifiers::empty();
+                        if raw.control() {
+                            mods |= Modifiers::CONTROL;
+                        }
+                        if raw.option() {
+                            mods |= Modifiers::ALT;
+                        }
+                        if raw.shift() {
+                            mods |= Modifiers::SHIFT;
+                        }
+                        if raw.command() {
+                            mods |= Modifiers::META;
+                        }
+                        let key = shortcut.key().to_key();
+                        let action = action_chord(&key, mods);
+                        assert!(
+                            !matches!(action, None | Some(crate::keys::TermAction::Ignore)),
+                            "menu shortcut {shortcut} for {} is unbound in keys.rs",
+                            cmd.label().content().snapshot().to_plain()
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1083,7 +1083,7 @@ impl AppState {
                 if matches!(action, TermAction::EndKeySequence) {
                     let mode = *session.terminal.term.lock().mode();
                     for p in &cand[..cand.len().saturating_sub(1)] {
-                        Self::write_seq_press(&session, p, mode);
+                        self.write_seq_press(&session, p, mode);
                     }
                     return KeyHandling::Handled;
                 }
@@ -1130,7 +1130,7 @@ impl AppState {
         }
         let mode = *session.terminal.term.lock().mode();
         for p in cand {
-            Self::write_seq_press(session, p, mode);
+            self.write_seq_press(session, p, mode);
         }
         KeyHandling::Handled
     }
@@ -1138,8 +1138,21 @@ impl AppState {
     /// Encode one captured sequence press to the PTY; a plain
     /// `Key::Character` writes its own text bytes (the TextInput that
     /// would carry them is suppressed while the sequence resolves).
-    pub(super) fn write_seq_press(session: &Session, p: &crate::config::SeqPress, mode: TermMode) {
-        if let Some(b) = crate::keys::key_to_bytes(&p.key, p.code, p.mods, mode) {
+    pub(super) fn write_seq_press(
+        &self,
+        session: &Session,
+        p: &crate::config::SeqPress,
+        mode: TermMode,
+    ) {
+        let option_as_alt = if cfg!(target_os = "macos") {
+            matches!(
+                self.config(|c| c.macos_option_as_alt),
+                crate::config::MacosOptionAsAlt::True
+            )
+        } else {
+            true
+        };
+        if let Some(b) = crate::keys::key_to_bytes(&p.key, p.code, p.mods, mode, option_as_alt) {
             session.terminal.write(b);
         } else if let Key::Character(text) = &p.key {
             session.terminal.write(text.as_bytes().to_vec());
