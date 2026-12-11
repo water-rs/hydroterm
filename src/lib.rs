@@ -8,7 +8,7 @@
 //! IME preedit, OSC title, tabs, font-size chords, alternate scroll,
 //! OSC8 hyperlinks, bell, kitty keyboard protocol, in-surface search,
 //! `key = value` config with hot reload, named themes, OSC 133 prompt
-//! marks + jump, OSC 7 cwd inheritance, bash shell integration.
+//! marks + jump, OSC 7 cwd inheritance, bash/zsh/fish shell integration.
 
 // `#[allow]` targets water-rs/lints (dylint) lint names — unknown to stable
 // rustc, which would warn on the attribute itself.
@@ -37,28 +37,41 @@ use waterui::prelude::*;
 use waterui::theme::Theme;
 use waterui::window::WindowState::{Fullscreen, Maximized};
 
-/// `hydroterm [--config PATH] [-e|-- COMMAND...] [+ACTION]`
-fn cli() -> (Option<std::path::PathBuf>, Option<Vec<String>>) {
-    let mut config_path = None;
-    let mut command = None;
-    let mut args = std::env::args().skip(1);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    config_path: Option<std::path::PathBuf>,
+    command: Option<Vec<String>>,
+    action: Option<String>,
+}
+
+fn parse_cli(mut args: impl Iterator<Item = String>) -> CliArgs {
+    let mut parsed = CliArgs::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--config" => config_path = args.next().map(std::path::PathBuf::from),
+            "--config" => parsed.config_path = args.next().map(std::path::PathBuf::from),
             "-e" | "--" => {
-                command = Some(args.by_ref().collect::<Vec<String>>());
+                let cmd: Vec<String> = args.by_ref().collect();
+                if !cmd.is_empty() {
+                    parsed.command = Some(cmd);
+                }
                 break;
             }
-            _ if arg.starts_with('+') => cli_action(&arg[1..], config_path.as_deref()),
+            _ if arg.starts_with('+') && parsed.action.is_none() => {
+                parsed.action = Some(arg[1..].to_owned());
+            }
             _ => {}
         }
     }
-    if let Some(cmd) = &command
-        && cmd.is_empty()
-    {
-        command = None;
+    parsed
+}
+
+/// `hydroterm [--config PATH] [-e|-- COMMAND...] [+ACTION]`
+fn cli() -> (Option<std::path::PathBuf>, Option<Vec<String>>) {
+    let parsed = parse_cli(std::env::args().skip(1));
+    if let Some(action) = parsed.action {
+        cli_action(&action, parsed.config_path.as_deref());
     }
-    (config_path, command)
+    (parsed.config_path, parsed.command)
 }
 
 /// Ghostty-style `+action` one-shots — print and exit.
@@ -288,4 +301,51 @@ pub fn run() {
             std::rc::Rc::new(material_style()) as std::rc::Rc<dyn hydrolysis::Style>,
         )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parse_cli_action_is_order_independent() {
+        let action_first = parse_cli(
+            ["+show-config", "--config", "/tmp/custom.conf"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let config_first = parse_cli(
+            ["--config", "/tmp/custom.conf", "+show-config"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let expected = CliArgs {
+            config_path: Some(PathBuf::from("/tmp/custom.conf")),
+            command: None,
+            action: Some("show-config".to_owned()),
+        };
+        assert_eq!(action_first, expected);
+        assert_eq!(config_first, expected);
+    }
+
+    #[test]
+    fn parse_cli_command_passthrough_ignores_plus_args() {
+        let parsed = parse_cli(
+            ["--config", "/tmp/a.conf", "-e", "echo", "+show-config"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        assert_eq!(
+            parsed,
+            CliArgs {
+                config_path: Some(PathBuf::from("/tmp/a.conf")),
+                command: Some(vec!["echo".to_owned(), "+show-config".to_owned()]),
+                action: None,
+            }
+        );
+
+        let empty_cmd = parse_cli(["--"].into_iter().map(str::to_owned));
+        assert_eq!(empty_cmd, CliArgs::default());
+    }
 }
