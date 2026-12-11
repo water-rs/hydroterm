@@ -549,8 +549,8 @@ pub struct AppConfig {
     /// non-key-bytes paths; `scroll-to-bottom = keystroke` covers key bytes).
     pub scroll_to_cursor: bool,
     /// `tab-bar-min-tabs` — hide the tab strip while fewer than this many
-    /// tabs exist (Ghostty `window-show-tab-bar = auto` ⇔ 2). Default 1
-    /// = always show.
+    /// tabs exist (Ghostty `window-show-tab-bar = auto` ⇔ 2). Default 2
+    /// = auto (show only when 2+ tabs exist).
     pub tab_bar_min_tabs: usize,
     /// `word-select-chars` — characters that terminate a word for
     /// double-click selection (alacritty `semantic_escape_chars`
@@ -793,7 +793,7 @@ impl Default for AppConfig {
             split_inherit_working_directory: true,
             inherit_font_size: true,
             scroll_to_cursor: true,
-            tab_bar_min_tabs: 1,
+            tab_bar_min_tabs: 2,
             link_url: true,
             link_hover: true,
             link_osc8: true,

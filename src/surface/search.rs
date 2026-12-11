@@ -312,13 +312,7 @@ impl SurfaceShared {
         } else {
             keep_active.min(n.saturating_sub(1))
         };
-        let status = if search.query.is_empty() {
-            String::new()
-        } else if n == 0 {
-            "no matches".to_string()
-        } else {
-            format!("{n} matches")
-        };
+        let status = format_search_status(&search.query, search.active, n);
         drop(guard);
         self.session.search_status.set_from(status);
         if let Some(target) = self.search_scroll_target() {
@@ -492,11 +486,20 @@ impl SurfaceShared {
 
     /// Step the search-match cursor by `dir` (+1 next, -1 prev), wrapping.
     pub(super) fn search_step(&self, dir: i32) {
-        if let Some(s) = self.search.borrow_mut().as_mut()
-            && !s.matches.is_empty()
-        {
-            let len = s.matches.len() as i32;
-            s.active = ((s.active as i32 + dir).rem_euclid(len)) as usize;
+        let next_status = {
+            let mut guard = self.search.borrow_mut();
+            if let Some(s) = guard.as_mut()
+                && !s.matches.is_empty()
+            {
+                let len = s.matches.len() as i32;
+                s.active = ((s.active as i32 + dir).rem_euclid(len)) as usize;
+                Some(format_search_status(&s.query, s.active, s.matches.len()))
+            } else {
+                None
+            }
+        };
+        if let Some(status) = next_status {
+            self.session.search_status.set_from(status);
         }
         if let Some(target) = self.search_scroll_target() {
             let cur = self.session.terminal.term.lock().grid().display_offset() as i32;
@@ -506,6 +509,16 @@ impl SurfaceShared {
                 .lock()
                 .scroll_display(Scroll::Delta(target - cur));
         }
+    }
+}
+
+pub(crate) fn format_search_status(query: &str, active: usize, total: usize) -> String {
+    if query.is_empty() {
+        String::new()
+    } else if total == 0 {
+        "No matches".to_string()
+    } else {
+        format!("{}/{total}", active + 1)
     }
 }
 

@@ -1199,17 +1199,15 @@ fn draw_scrollbar(cx: &mut Cx, ctx: &DrawContext<'_>) {
     let thumb_top = (s.history_size - s.display_offset) as f32 / total as f32;
     let track_h = ctx.height;
     let bar_h = (track_h * frac).max(24.0);
-    let bar_y = track_h * thumb_top;
+    let bar_y = (track_h - bar_h) * thumb_top / (1.0 - frac).max(f32::EPSILON);
     cx.fill(
-        rect(ctx.width - 4.0, bar_y, 3.0, bar_h),
-        working_alpha(
-            Rgb {
-                r: 255,
-                g: 255,
-                b: 255,
-            },
-            0.25,
+        rect(
+            ctx.width - 7.0,
+            bar_y.clamp(0.0, (track_h - bar_h).max(0.0)),
+            5.0,
+            bar_h,
         ),
+        working_alpha(ctx.palette.foreground, 0.36),
     );
 }
 
