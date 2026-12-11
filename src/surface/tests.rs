@@ -409,6 +409,119 @@ fn paste_input_event_routes_multiline_to_protection() {
     );
 }
 
+#[test]
+fn option_b_never_double_emits_paired_text_input() {
+    use crate::config::MacosOptionAsAlt;
+
+    let send_option_b = |fx: &InputFixture, mod_code: Code| {
+        fx.canvas.view.input(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Named(NamedKey::Alt),
+            code: mod_code,
+            modifiers: Modifiers::ALT,
+            repeat: false,
+        });
+        fx.canvas.view.input(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Character("b".into()),
+            code: Code::KeyB,
+            modifiers: Modifiers::ALT,
+            repeat: false,
+        });
+        fx.canvas
+            .view
+            .input(&SurfaceInputEvent::TextInput(Str::from("∫")));
+        fx.canvas.view.input(&SurfaceInputEvent::Key {
+            pressed: false,
+            key: Key::Named(NamedKey::Alt),
+            code: mod_code,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+        });
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        // Default (`false`): Option+B composes `∫` once without ESC prefix.
+        let fx = surface_input_fixture();
+        assert_eq!(
+            fx.app.config(|c| c.macos_option_as_alt),
+            MacosOptionAsAlt::False
+        );
+        send_option_b(&fx, Code::AltLeft);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            "∫".as_bytes()
+        );
+
+        // `true`: Option+B emits ESC b once and suppresses paired `∫`.
+        let fx = surface_input_fixture();
+        fx.app.cfg.borrow_mut().config.macos_option_as_alt = MacosOptionAsAlt::True;
+        send_option_b(&fx, Code::AltLeft);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            b"\x1bb"
+        );
+
+        // `left`: Left Option emits ESC b, Right Option composes `∫`.
+        let fx = surface_input_fixture();
+        fx.app.cfg.borrow_mut().config.macos_option_as_alt = MacosOptionAsAlt::Left;
+        send_option_b(&fx, Code::AltLeft);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            b"\x1bb"
+        );
+        let fx = surface_input_fixture();
+        fx.app.cfg.borrow_mut().config.macos_option_as_alt = MacosOptionAsAlt::Left;
+        send_option_b(&fx, Code::AltRight);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            "∫".as_bytes()
+        );
+
+        // `right`: Right Option emits ESC b, Left Option composes `∫`.
+        let fx = surface_input_fixture();
+        fx.app.cfg.borrow_mut().config.macos_option_as_alt = MacosOptionAsAlt::Right;
+        send_option_b(&fx, Code::AltRight);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            b"\x1bb"
+        );
+        let fx = surface_input_fixture();
+        fx.app.cfg.borrow_mut().config.macos_option_as_alt = MacosOptionAsAlt::Right;
+        send_option_b(&fx, Code::AltLeft);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            "∫".as_bytes()
+        );
+
+        // Named keys (`Option+Backspace`) still emit ESC DEL even under `false`.
+        let fx = surface_input_fixture();
+        fx.canvas.view.input(&SurfaceInputEvent::Key {
+            pressed: true,
+            key: Key::Named(NamedKey::Backspace),
+            code: Code::Backspace,
+            modifiers: Modifiers::ALT,
+            repeat: false,
+        });
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            b"\x1b\x7f"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = MacosOptionAsAlt::False;
+        let fx = surface_input_fixture();
+        send_option_b(&fx, Code::AltLeft);
+        assert_eq!(
+            fx.session.terminal.pending_input_bytes().as_slice(),
+            b"\x1bb"
+        );
+    }
+}
+
 /// Binding a [`CanvasSession`] to a replacement engine's resources must
 /// seamlessly re-register the semantic `background-image` `ImageSource`.
 #[test]

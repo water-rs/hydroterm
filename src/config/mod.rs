@@ -353,8 +353,12 @@ pub struct AppConfig {
     /// `false` never shows the chip.
     pub link_previews: LinkPreviews,
     /// Modifier that must be held for click-to-open-link (Ghostty
-    /// `open-link-modifier`-style); default Control.
+    /// `open-link-modifier`-style); default Super (Command) on macOS, Control
+    /// elsewhere.
     pub open_link_modifier: LinkMod,
+    /// `macos-option-as-alt` — whether macOS Option keys act as Alt for
+    /// printable characters (`false`/`true`/`left`/`right`, default `false`).
+    pub macos_option_as_alt: MacosOptionAsAlt,
     /// Multi-click (word/line select) timing window in milliseconds.
     pub click_interval: u64,
     /// Invert the selected cells' foreground/background (Ghostty
@@ -728,7 +732,12 @@ impl Default for AppConfig {
             window_height: 0.0,
             window_x: None,
             window_y: None,
-            open_link_modifier: LinkMod::Ctrl,
+            open_link_modifier: if cfg!(target_os = "macos") {
+                LinkMod::Super
+            } else {
+                LinkMod::Ctrl
+            },
+            macos_option_as_alt: MacosOptionAsAlt::False,
             click_interval: 400,
             selection_invert: false,
             window_save_state: false,

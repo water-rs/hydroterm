@@ -42,6 +42,24 @@ impl InputState {
         })
     }
 
+    /// Whether `Modifiers::ALT` should emit `ESC`-prefixed bytes for printable
+    /// characters on this press. Always true off macOS; on macOS, governed by
+    /// `macos-option-as-alt` and the currently held Option key(s).
+    pub(super) fn option_acts_as_alt(&self, mods: Modifiers) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            mods.contains(Modifiers::ALT)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            mods.contains(Modifiers::ALT)
+                && self
+                    .app
+                    .config(|c| c.macos_option_as_alt)
+                    .matches_held(&self.held_mod_codes.borrow())
+        }
+    }
+
     /// Track a held/released physical modifier `Code` (no-op for
     /// non-modifier keys). Runs at the top of `on_key` so the updated
     /// set is what `effective_mods` sees for this same event.
@@ -239,7 +257,15 @@ impl InputState {
                     return true;
                 }
             }
-            if let Some(bytes) = key_to_bytes(key, code, mods, mode) {
+            let option_as_alt = self.option_acts_as_alt(mods);
+            if let Some(bytes) = key_to_bytes(key, code, mods, mode, option_as_alt) {
+                // Suppress paired `TextInput` whenever a character key already
+                // emitted encoded bytes (e.g. Option+B under
+                // `macos-option-as-alt = true` or Alt+char off macOS) so the
+                // composed character is never written alongside the ESC bytes.
+                if matches!(key, Key::Character(_)) {
+                    self.suppress_key_text.set(true);
+                }
                 // ANSI KAM (`CSI 2 h`, gated by `vt-kam-allowed`):
                 // the program holds the keyboard lock — key bytes are
                 // dropped, not queued. App keybinds above still fire.
@@ -370,7 +396,8 @@ impl InputState {
     /// the sequence resolves.
     pub(super) fn write_seq_presses(&self, presses: &[SeqPress], mode: TermMode) {
         for p in presses {
-            if let Some(bytes) = key_to_bytes(&p.key, p.code, p.mods, mode) {
+            let option_as_alt = self.option_acts_as_alt(p.mods);
+            if let Some(bytes) = key_to_bytes(&p.key, p.code, p.mods, mode, option_as_alt) {
                 self.write(bytes);
             } else if let Key::Character(text) = &p.key {
                 self.write(text.as_bytes().to_vec());

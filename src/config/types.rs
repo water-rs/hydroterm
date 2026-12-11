@@ -394,12 +394,12 @@ pub struct PaletteEntryCfg {
 /// Modifier required to open links with a click (`open-link-modifier`).
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum LinkMod {
-    /// Control key (default, Ghostty-compatible).
+    /// Control key (default off macOS).
     #[default]
     Ctrl,
     Shift,
     Alt,
-    /// The "super"/meta key.
+    /// The "super"/meta key (Command, default on macOS).
     Super,
 }
 
@@ -412,6 +412,36 @@ impl std::str::FromStr for LinkMod {
             "alt" => Ok(Self::Alt),
             "super" => Ok(Self::Super),
             other => Err(format!("bad open-link-modifier {other:?}")),
+        }
+    }
+}
+
+/// `macos-option-as-alt` — whether macOS Option keys act as Alt (emitting
+/// ESC-prefixed sequences instead of composing Unicode characters).
+/// Ghostty `macos-option-as-alt`, default `false`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum MacosOptionAsAlt {
+    /// Neither Option key acts as Alt; Option composes characters via AppKit.
+    #[default]
+    False,
+    /// Both Option keys act as Alt.
+    True,
+    /// Only the left Option key acts as Alt; right Option composes characters.
+    Left,
+    /// Only the right Option key acts as Alt; left Option composes characters.
+    Right,
+}
+
+impl MacosOptionAsAlt {
+    /// Whether the currently held physical modifier `Code`s qualify Option as
+    /// Alt under this policy.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn matches_held(self, held_mod_codes: &std::collections::HashSet<Code>) -> bool {
+        match self {
+            Self::False => false,
+            Self::True => true,
+            Self::Left => held_mod_codes.contains(&Code::AltLeft),
+            Self::Right => held_mod_codes.contains(&Code::AltRight),
         }
     }
 }

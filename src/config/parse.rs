@@ -769,6 +769,16 @@ impl AppConfig {
                         Err(e) => errors.push(format!("line {}: {e}", n + 1)),
                     }
                 }
+                "macos-option-as-alt" => match value {
+                    "false" => cfg.macos_option_as_alt = MacosOptionAsAlt::False,
+                    "true" => cfg.macos_option_as_alt = MacosOptionAsAlt::True,
+                    "left" => cfg.macos_option_as_alt = MacosOptionAsAlt::Left,
+                    "right" => cfg.macos_option_as_alt = MacosOptionAsAlt::Right,
+                    _ => errors.push(format!(
+                        "line {}: bad macos-option-as-alt {value:?} (want false|true|left|right)",
+                        n + 1
+                    )),
+                },
                 "click-repeat-interval" => match value.parse::<u64>() {
                     Ok(v) if (50..=2000).contains(&v) => cfg.click_interval = v,
                     _ => errors.push(format!("line {}: bad click-repeat-interval {value:?}", n + 1)),
