@@ -669,10 +669,14 @@ impl View for AppWindowRoot {
             if mount_state.config(|c| c.window_save_state)
                 && let Some(frame) = mount_state.window_frame.borrow().clone()
             {
+                let window_state = mount_state.window_state.clone();
                 spawn_local(async move {
                     let mut last = Rect::new(Point::new(f32::NAN, f32::NAN), Size::zero());
                     loop {
                         sleep(std::time::Duration::from_millis(500)).await;
+                        if window_state.snapshot() == WindowState::Closed {
+                            break;
+                        }
                         let f = frame.snapshot();
                         if f != last {
                             last = f;

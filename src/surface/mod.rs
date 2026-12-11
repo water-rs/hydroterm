@@ -88,9 +88,9 @@ fn blink_on_phase(phase: u128) -> bool {
 /// facts only; the canvas framework owns every frame deadline and cadence.
 #[derive(Clone, Copy)]
 struct ClockActivity {
-    /// Cursor blink is enabled for the frame just rendered.
+    /// Cursor blink is enabled for a focused, visible surface on the frame just rendered.
     blink: bool,
-    /// Bell, resize-overlay, or search animation is live.
+    /// Bell, resize-overlay, or search animation is live on a visible surface.
     continuous_animation: bool,
 }
 
@@ -1863,10 +1863,19 @@ impl DrawState {
         }
         self.session.pane_px.set((width, height));
 
-        let cursor_blinking = self
+        let is_selected_tab = self
             .app
-            .config(|c| c.cursor_blink)
-            .unwrap_or(snapshot.cursor_style.blinking);
+            .session_tab
+            .lock()
+            .unwrap()
+            .get(&self.session.id)
+            .is_none_or(|&tab_id| self.app.selected.snapshot() == tab_id);
+        let cursor_blinking = self.sh.focused.get()
+            && is_selected_tab
+            && self
+                .app
+                .config(|c| c.cursor_blink)
+                .unwrap_or(snapshot.cursor_style.blinking);
         let bell_live = self
             .bell_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs_f32(BELL_FLASH_SECS));
@@ -1879,8 +1888,8 @@ impl DrawState {
             self.session.resize_label.set(None);
         }
 
-        let blink_phase = blink_phase(blink_elapsed);
-        self.build(cx, width, height, blink_on_phase(blink_phase), &snapshot);
+        let blink_on = !cursor_blinking || blink_on_phase(blink_phase(blink_elapsed));
+        self.build(cx, width, height, blink_on, &snapshot);
         self.sync_a11y_value(&snapshot);
 
         if self.input_stats {
@@ -1898,7 +1907,8 @@ impl DrawState {
 
         ClockActivity {
             blink: cursor_blinking,
-            continuous_animation: bell_live || resize_live || self.search.borrow().is_some(),
+            continuous_animation: is_selected_tab
+                && (bell_live || resize_live || self.search.borrow().is_some()),
         }
     }
 
