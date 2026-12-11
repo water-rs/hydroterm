@@ -924,19 +924,44 @@ fn macos_utf8_locale_fallback(
     out
 }
 
+/// Return `-l` when launching a default login shell on macOS for shells that
+/// accept `-l`. GUI launches on macOS do not inherit a login shell environment,
+/// so default shells must run as login shells to source `/etc/zprofile`
+/// (`path_helper`) and `~/.zprofile` (e.g. Homebrew `PATH`).
+fn default_login_args(name: &str, login: bool) -> Vec<String> {
+    if login && matches!(name, "zsh" | "bash" | "fish" | "sh" | "ksh" | "dash" | "nu") {
+        vec!["-l".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The user's `$SHELL` plus args/env that inject shell integration where
 /// supported — bash gets `--rcfile <generated>`, zsh a `ZDOTDIR` with
 /// chain-sourcing `.zshenv`/`.zprofile`/`.zshrc`/`.zlogin` shims, fish a
 /// `-C` init command. All emit OSC 133 prompt marks and OSC 7 cwd.
 /// `shell-integration` limits injection to one shell (`none` disables it
-/// entirely, `detect` is all supported).
+/// entirely, `detect` is all supported). On macOS, default shells launch as
+/// login shells.
 fn shell_with_integration(
     mode: crate::config::ShellIntegration,
     features: crate::config::ShellFeatures,
 ) -> (Shell, HashMap<String, String>) {
-    use crate::config::ShellIntegration as SI;
     let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let (program, args, env) =
+        shell_command_with_integration(program, mode, features, cfg!(target_os = "macos"));
+    (Shell::new(program, args), env)
+}
+
+fn shell_command_with_integration(
+    program: String,
+    mode: crate::config::ShellIntegration,
+    features: crate::config::ShellFeatures,
+    macos_login: bool,
+) -> (String, Vec<String>, HashMap<String, String>) {
+    use crate::config::ShellIntegration as SI;
     let name = program.rsplit('/').next().unwrap_or("");
+    let login_args = default_login_args(name, macos_login);
     let wants = match mode {
         SI::Detect => Some(name),
         SI::Bash => Some("bash"),
@@ -945,28 +970,28 @@ fn shell_with_integration(
         SI::None => None,
     };
     if wants != Some(name) {
-        return (Shell::new(program, Vec::new()), HashMap::new());
+        return (program, login_args, HashMap::new());
     }
     match name {
-        "bash" => match bash_integration_rc(features) {
-            Some(rc) => (
-                Shell::new(program, vec!["--rcfile".into(), rc]),
-                HashMap::new(),
-            ),
-            None => (Shell::new(program, Vec::new()), HashMap::new()),
+        "bash" => match bash_integration_rc(features, macos_login) {
+            // GNU bash ignores `--rcfile` when `-l` is also passed, so when
+            // `macos_login` is true `bash_rc` sources the login profile files.
+            Some(rc) => (program, vec!["--rcfile".into(), rc], HashMap::new()),
+            None => (program, login_args, HashMap::new()),
         },
         "zsh" => match zsh_integration_dir(features) {
             Some(dir) => {
                 let env = zsh_integration_env(dir, std::env::var("ZDOTDIR").ok());
-                (Shell::new(program, Vec::new()), env)
+                (program, login_args, env)
             }
-            None => (Shell::new(program, Vec::new()), HashMap::new()),
+            None => (program, login_args, HashMap::new()),
         },
-        "fish" => (
-            Shell::new(program, vec!["-C".into(), FISH_INTEGRATION.into()]),
-            HashMap::new(),
-        ),
-        _ => (Shell::new(program, Vec::new()), HashMap::new()),
+        "fish" => {
+            let mut args = login_args;
+            args.extend(["-C".into(), FISH_INTEGRATION.into()]);
+            (program, args, HashMap::new())
+        }
+        _ => (program, login_args, HashMap::new()),
     }
 }
 
@@ -987,8 +1012,12 @@ fn integration_base() -> Option<PathBuf> {
 /// `title` drives the window/tab title from the prompt, `cursor` switches
 /// the cursor to a bar while editing, `sudo` keeps the terminal's env
 /// under sudo.
-fn bash_rc(features: &crate::config::ShellFeatures) -> String {
-    let mut rc = include_str!("integration/bash.bashrc").to_owned();
+fn bash_rc(features: &crate::config::ShellFeatures, login: bool) -> String {
+    let mut rc = String::new();
+    if login {
+        rc.push_str(include_str!("integration/bash-login.bash"));
+    }
+    rc.push_str(include_str!("integration/bash.bashrc"));
     if features.title {
         rc.push_str(include_str!("integration/bash-title.bash"));
     }
@@ -1001,9 +1030,9 @@ fn bash_rc(features: &crate::config::ShellFeatures) -> String {
     rc
 }
 
-fn bash_integration_rc(features: crate::config::ShellFeatures) -> Option<String> {
+fn bash_integration_rc(features: crate::config::ShellFeatures, login: bool) -> Option<String> {
     let path = integration_base()?.join("shell-integration.bash");
-    std::fs::write(&path, bash_rc(&features)).ok()?;
+    std::fs::write(&path, bash_rc(&features, login)).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -2447,11 +2476,14 @@ mod tests {
     /// multi-line redisplay (overwrites, stray cursor offsets).
     #[test]
     fn bash_prompt_marks_are_zero_width() {
-        let rc = bash_rc(&ShellFeatures {
-            title: false,
-            cursor: false,
-            sudo: false,
-        });
+        let rc = bash_rc(
+            &ShellFeatures {
+                title: false,
+                cursor: false,
+                sudo: false,
+            },
+            false,
+        );
         assert!(rc.contains(r#"PS1='\[\e]133;B\e\\\]'"#));
         assert!(rc.contains(r#"PS0='\[\e]133;C\e\\\]'"#));
         // bash repaints only the last prompt row on SIGWINCH — match the
@@ -2462,21 +2494,91 @@ mod tests {
 
     #[test]
     fn bash_integration_feature_blocks() {
-        let none = bash_rc(&ShellFeatures {
-            title: false,
-            cursor: false,
-            sudo: false,
-        });
+        let none = bash_rc(
+            &ShellFeatures {
+                title: false,
+                cursor: false,
+                sudo: false,
+            },
+            false,
+        );
         assert!(!none.contains("\\e]0;"));
         assert!(!none.contains("sudo()"));
-        let all = bash_rc(&ShellFeatures {
-            title: true,
-            cursor: true,
-            sudo: true,
-        });
+        assert!(!none.contains(".bash_profile"));
+        let all = bash_rc(
+            &ShellFeatures {
+                title: true,
+                cursor: true,
+                sudo: true,
+            },
+            true,
+        );
         assert!(all.contains("\\e]0;\\u@\\h:\\w\\a"));
         assert!(all.contains("\\e[5 q"));
         assert!(all.contains("sudo()"));
+        assert!(all.contains(".bash_profile"));
+    }
+
+    #[test]
+    fn macos_default_shells_launch_as_login_shells() {
+        use crate::config::ShellIntegration;
+
+        let features = ShellFeatures {
+            title: true,
+            cursor: true,
+            sudo: true,
+        };
+        let (zsh_prog, zsh_args, zsh_env) = shell_command_with_integration(
+            "/bin/zsh".into(),
+            ShellIntegration::Detect,
+            features,
+            true,
+        );
+        assert_eq!(zsh_prog, "/bin/zsh");
+        assert_eq!(zsh_args, ["-l"]);
+        assert!(zsh_env.contains_key("ZDOTDIR"));
+
+        let (_, zsh_none_args, zsh_none_env) = shell_command_with_integration(
+            "/bin/zsh".into(),
+            ShellIntegration::None,
+            features,
+            true,
+        );
+        assert_eq!(zsh_none_args, ["-l"]);
+        assert!(zsh_none_env.is_empty());
+
+        let (_, zsh_linux_args, _) = shell_command_with_integration(
+            "/bin/zsh".into(),
+            ShellIntegration::Detect,
+            features,
+            false,
+        );
+        assert!(zsh_linux_args.is_empty());
+
+        let (_, fish_mac_args, _) = shell_command_with_integration(
+            "/opt/homebrew/bin/fish".into(),
+            ShellIntegration::Detect,
+            features,
+            true,
+        );
+        assert_eq!(fish_mac_args[0], "-l");
+        assert_eq!(fish_mac_args[1], "-C");
+
+        let (_, fish_linux_args, _) = shell_command_with_integration(
+            "/usr/bin/fish".into(),
+            ShellIntegration::Detect,
+            features,
+            false,
+        );
+        assert_eq!(fish_linux_args[0], "-C");
+
+        let (_, bash_mac_none_args, _) = shell_command_with_integration(
+            "/bin/bash".into(),
+            ShellIntegration::None,
+            features,
+            true,
+        );
+        assert_eq!(bash_mac_none_args, ["-l"]);
     }
 
     #[test]
