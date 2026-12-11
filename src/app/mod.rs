@@ -31,14 +31,11 @@ use waterui::reactive::collection::{BindingList, SignalCollection};
 use waterui::reactive::impl_constant;
 use waterui::reactive::zip::zip;
 use waterui::shape::{RoundedRectangle, ShapeExt};
-use waterui::sheet::{Sheet, SheetDetent};
 use waterui::snackbar::{Snackbar, SnackbarManager};
 use waterui::state;
 use waterui::task::{sleep, spawn_local};
 use waterui::theme::ColorScheme;
-use waterui::theme::color::{
-    Accent, Background, Border, Foreground, MutedForeground, Scrim, Surface,
-};
+use waterui::theme::color::{Border, Foreground, Scrim, Surface};
 use waterui::widget::condition::when;
 use waterui::window::{
     Activation, CloseReply, Monitor, MonitorSelector, PresentMode, UserAttention, Window,
@@ -57,7 +54,85 @@ use crate::surface::{TermSurface, dump_grid_ansi};
 use crate::terminal::Terminal;
 
 /// Fixed height of the tab strip at every window size.
-const TAB_STRIP_HEIGHT: f32 = 30.0;
+const TAB_STRIP_HEIGHT: f32 = 34.0;
+
+/// Palette-derived colors for window chrome (tab strip, search bar, titlebar
+/// safe-area bleed) so chrome always harmonizes with the terminal theme and
+/// translucency rather than showing default Material purple accents.
+#[derive(Clone, Debug)]
+pub struct ChromePalette {
+    /// Subtle tonal bar fill behind the tab strip and search bar.
+    pub bar_bg: Color,
+    /// Active tab pill fill.
+    pub tab_active_bg: Color,
+    /// Inactive tab hover fill.
+    pub tab_hover_bg: Color,
+    /// Active tab label color.
+    pub tab_fg: Color,
+    /// Inactive tab label color.
+    pub tab_muted_fg: Color,
+    /// Accent dot / highlight color from the terminal theme.
+    pub accent: Color,
+    /// 1pt hairline divider separating chrome from the terminal grid.
+    pub border: Color,
+    /// Titlebar safe-area fill matching the terminal background at live opacity.
+    pub titlebar_bg: Color,
+}
+
+fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Color {
+    let ch = |x: u8, y: u8| {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::srgb(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b))
+}
+
+impl ChromePalette {
+    pub(super) fn from_palette(palette: &Palette, config: &AppConfig, opacity: f32) -> Self {
+        let bg = palette.background;
+        let fg = palette.foreground;
+        let dark =
+            (0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.722 * f64::from(bg.b)) < 127.5;
+        let bar_base = config.titlebar_background.map_or_else(
+            || {
+                if dark {
+                    mix_rgb(bg, fg, 0.05)
+                } else {
+                    mix_rgb(bg, Rgb { r: 0, g: 0, b: 0 }, 0.04)
+                }
+            },
+            |c| Color::srgb(c.r, c.g, c.b),
+        );
+        let tab_active_bg = if dark {
+            mix_rgb(bg, fg, 0.11).with_opacity(opacity.max(0.85))
+        } else {
+            Color::srgb(255, 255, 255).with_opacity(opacity.max(0.92))
+        };
+        let tab_fg = config.titlebar_foreground.map_or_else(
+            || Color::srgb(fg.r, fg.g, fg.b),
+            |c| Color::srgb(c.r, c.g, c.b),
+        );
+        let tab_muted_fg = config.titlebar_foreground.map_or_else(
+            || mix_rgb(bg, fg, 0.56),
+            |c| Color::srgb(c.r, c.g, c.b).with_opacity(0.65),
+        );
+        let titlebar_base = config.titlebar_background.map_or_else(
+            || Color::srgb(bg.r, bg.g, bg.b),
+            |c| Color::srgb(c.r, c.g, c.b),
+        );
+        Self {
+            bar_bg: bar_base.with_opacity(opacity),
+            tab_active_bg,
+            tab_hover_bg: Color::srgb(fg.r, fg.g, fg.b).with_opacity(0.07),
+            tab_fg,
+            tab_muted_fg,
+            accent: Color::srgb(palette.accent.r, palette.accent.g, palette.accent.b),
+            border: Color::srgb(fg.r, fg.g, fg.b).with_opacity(if dark { 0.12 } else { 0.14 }),
+            titlebar_bg: titlebar_base.with_opacity(opacity),
+        }
+    }
+}
 
 mod hotkey;
 mod palette_ui;
@@ -126,6 +201,9 @@ pub struct AppShared {
     /// the band and its labels. `None` keeps the theme look.
     pub titlebar_bg: Binding<Option<Rgb>>,
     pub titlebar_fg: Binding<Option<Rgb>>,
+    /// Palette-derived reactive colors for window chrome (tab strip, search bar,
+    /// titlebar safe-area bleed).
+    pub chrome: Binding<ChromePalette>,
     /// Window state binding — normal/minimized/fullscreen/closed.
     /// Owned by us so keybinds can toggle fullscreen.
     pub window_state: Binding<WindowState>,
@@ -579,7 +657,7 @@ impl AppState {
                 }),
                 window_level: binding(WindowLevel::Normal),
                 window_style: binding(if for_declared && watcher.config.window_decoration {
-                    WindowStyle::Titled
+                    decorated_window_style()
                 } else {
                     WindowStyle::Borderless
                 }),
@@ -594,6 +672,11 @@ impl AppState {
                 cell_size: binding(Size::new(9.0, 18.0)),
                 titlebar_bg: binding(watcher.config.titlebar_background),
                 titlebar_fg: binding(watcher.config.titlebar_foreground),
+                chrome: binding(ChromePalette::from_palette(
+                    &palette,
+                    &watcher.config,
+                    watcher.config.background_opacity,
+                )),
                 window_frame: Rc::new(RefCell::new(None)),
                 window_scheme: binding(crate::theme::scheme_for(
                     &watcher.config.window_theme,
@@ -1083,7 +1166,7 @@ impl AppState {
                 if matches!(action, TermAction::EndKeySequence) {
                     let mode = *session.terminal.term.lock().mode();
                     for p in &cand[..cand.len().saturating_sub(1)] {
-                        Self::write_seq_press(&session, p, mode);
+                        self.write_seq_press(&session, p, mode);
                     }
                     return KeyHandling::Handled;
                 }
@@ -1130,7 +1213,7 @@ impl AppState {
         }
         let mode = *session.terminal.term.lock().mode();
         for p in cand {
-            Self::write_seq_press(session, p, mode);
+            self.write_seq_press(session, p, mode);
         }
         KeyHandling::Handled
     }
@@ -1138,8 +1221,21 @@ impl AppState {
     /// Encode one captured sequence press to the PTY; a plain
     /// `Key::Character` writes its own text bytes (the TextInput that
     /// would carry them is suppressed while the sequence resolves).
-    pub(super) fn write_seq_press(session: &Session, p: &crate::config::SeqPress, mode: TermMode) {
-        if let Some(b) = crate::keys::key_to_bytes(&p.key, p.code, p.mods, mode) {
+    pub(super) fn write_seq_press(
+        &self,
+        session: &Session,
+        p: &crate::config::SeqPress,
+        mode: TermMode,
+    ) {
+        let option_as_alt = if cfg!(target_os = "macos") {
+            matches!(
+                self.config(|c| c.macos_option_as_alt),
+                crate::config::MacosOptionAsAlt::True
+            )
+        } else {
+            true
+        };
+        if let Some(b) = crate::keys::key_to_bytes(&p.key, p.code, p.mods, mode, option_as_alt) {
             session.terminal.write(b);
         } else if let Key::Character(text) = &p.key {
             session.terminal.write(text.as_bytes().to_vec());

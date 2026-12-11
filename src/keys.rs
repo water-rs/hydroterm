@@ -10,7 +10,18 @@ use waterui::component::{Shortcut, ShortcutKey, ShortcutNamedKey};
 /// text for the key when the platform produced it (text input comes via
 /// `TextInput` separately; here we only care about control/alt paths and
 /// named keys).
-pub fn key_to_bytes(key: &Key, code: Code, mods: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+///
+/// `option_as_alt` controls whether `Modifiers::ALT` prefixes printable
+/// `Key::Character` presses with `ESC`. On macOS this reflects
+/// `macos-option-as-alt` for the held Option key; named keys (such as
+/// `Option+Backspace`) still encode regardless.
+pub fn key_to_bytes(
+    key: &Key,
+    code: Code,
+    mods: Modifiers,
+    mode: TermMode,
+    option_as_alt: bool,
+) -> Option<Vec<u8>> {
     let shift = mods.contains(Modifiers::SHIFT);
     let ctrl = mods.contains(Modifiers::CONTROL);
     let alt = mods.contains(Modifiers::ALT) || mods.contains(Modifiers::META);
@@ -60,8 +71,12 @@ pub fn key_to_bytes(key: &Key, code: Code, mods: Modifiers, mode: TermMode) -> O
         return None;
     }
 
-    // Alt+char → ESC prefix.
-    if alt {
+    // Alt+char → ESC prefix. On macOS, Option only prefixes printable text
+    // when `macos-option-as-alt` enables the held Option key; otherwise
+    // Option-composed Unicode characters arrive once via `TextInput`.
+    let meta_text =
+        mods.contains(Modifiers::META) || (mods.contains(Modifiers::ALT) && option_as_alt);
+    if meta_text {
         let mut out = vec![0x1b];
         if shift {
             out.extend(text.to_uppercase().as_bytes());
@@ -357,19 +372,36 @@ const fn binding(key: ShortcutKey, modifiers: Modifiers, action: TermAction) -> 
     }
 }
 
-fn shortcut_key_matches(binding: &ActionBinding, key: &Key, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        binding.key.to_key() == *key
-    } else {
-        match (&binding.key, key) {
-            (ShortcutKey::Character(expected), Key::Character(pressed)) => {
-                pressed.to_ascii_lowercase() == expected.to_string()
+fn shortcut_key_matches(
+    binding: &ActionBinding,
+    key: &Key,
+    mods: Modifiers,
+    case_sensitive: bool,
+) -> bool {
+    match (&binding.key, key) {
+        (ShortcutKey::Character(expected), Key::Character(pressed)) => {
+            // AppKit reports `Cmd+Shift+<letter>` with an uppercase logical
+            // key (e.g. `Key::Character("D")` + `META | SHIFT`). Fold ASCII
+            // alphabetic keys under `META`/`CONTROL` while keeping shifted
+            // punctuation (e.g. `{`/`}` vs `[`/`]`) exact.
+            let fold_ascii_letter = !case_sensitive
+                || (expected.is_ascii_alphabetic()
+                    && mods.intersects(Modifiers::META | Modifiers::CONTROL));
+            if fold_ascii_letter {
+                let mut chars = pressed.chars();
+                matches!(
+                    (chars.next(), chars.next()),
+                    (Some(actual), None) if actual.eq_ignore_ascii_case(expected)
+                )
+            } else {
+                let mut buf = [0u8; 4];
+                pressed.as_str() == expected.encode_utf8(&mut buf)
             }
-            (ShortcutKey::Named(expected), Key::Named(pressed)) => {
-                NamedKey::from(*expected) == *pressed
-            }
-            _ => false,
         }
+        (ShortcutKey::Named(expected), Key::Named(pressed)) => {
+            NamedKey::from(*expected) == *pressed
+        }
+        _ => false,
     }
 }
 
@@ -379,7 +411,7 @@ fn binding_matches(
     mods: Modifiers,
     case_sensitive: bool,
 ) -> bool {
-    binding.modifiers == mods && shortcut_key_matches(binding, key, case_sensitive)
+    binding.modifiers == mods && shortcut_key_matches(binding, key, mods, case_sensitive)
 }
 
 fn lookup_action(
@@ -1632,14 +1664,26 @@ mod tests {
     }
 
     #[test]
-    fn macos_chords_keep_exact_modifiers_and_character_case() {
+    fn macos_chords_fold_ascii_letters_and_keep_punctuation_exact() {
+        let cmd_shift = Modifiers::META | Modifiers::SHIFT;
+        for (upper, expected) in [
+            ("D", TermAction::SplitDown),
+            ("W", TermAction::CloseWindow),
+            ("T", TermAction::Undo),
+            ("F", TermAction::EndSearch),
+            ("G", TermAction::NavigateSearch(-1)),
+            ("P", TermAction::Palette),
+            ("Z", TermAction::Redo),
+        ] {
+            assert_eq!(
+                action_chord(&Key::Character(upper.into()), cmd_shift),
+                Some(expected),
+                "Cmd+Shift+{upper} should match"
+            );
+        }
         assert_eq!(
             macos_action_chord(&Key::Character("T".into()), Modifiers::META),
-            None
-        );
-        assert_eq!(
-            action_chord(&Key::Character("T".into()), Modifiers::META),
-            Some(TermAction::Ignore)
+            Some(TermAction::NewTab)
         );
         assert_eq!(
             macos_action_chord(
@@ -1654,6 +1698,31 @@ mod tests {
                 Modifiers::META | Modifiers::CAPS_LOCK
             ),
             None
+        );
+        // Punctuation stays exact so shifted `{`/`}` stay distinct from `[`/`]`.
+        assert_eq!(
+            action_chord(&Key::Character("{".into()), cmd_shift),
+            Some(TermAction::PrevTab)
+        );
+        assert_eq!(
+            action_chord(&Key::Character("[".into()), cmd_shift),
+            Some(TermAction::Ignore)
+        );
+        assert_eq!(
+            action_chord(&Key::Character("[".into()), Modifiers::META),
+            Some(TermAction::FocusPrevPane)
+        );
+        assert_eq!(
+            action_chord(&Key::Character("}".into()), cmd_shift),
+            Some(TermAction::NextTab)
+        );
+        assert_eq!(
+            action_chord(&Key::Character("]".into()), cmd_shift),
+            Some(TermAction::Ignore)
+        );
+        assert_eq!(
+            action_chord(&Key::Character("]".into()), Modifiers::META),
+            Some(TermAction::FocusNextPane)
         );
         assert_eq!(
             action_chord(&Key::Named(NamedKey::ArrowLeft), Modifiers::META),
@@ -1824,6 +1893,78 @@ mod tests {
         assert_eq!(
             tab_chord(&Key::Character("9".into()), Code::Digit9, Modifiers::ALT),
             Some(TermAction::SelectTab(9))
+        );
+    }
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::*;
+
+    #[test]
+    fn option_as_alt_gates_printable_alt_bytes_only() {
+        let mode = TermMode::empty();
+        assert_eq!(
+            key_to_bytes(
+                &Key::Character("b".into()),
+                Code::KeyB,
+                Modifiers::ALT,
+                mode,
+                true,
+            ),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(
+                &Key::Character("b".into()),
+                Code::KeyB,
+                Modifiers::ALT,
+                mode,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            key_to_bytes(
+                &Key::Character("B".into()),
+                Code::KeyB,
+                Modifiers::ALT | Modifiers::SHIFT,
+                mode,
+                true,
+            ),
+            Some(b"\x1bB".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(
+                &Key::Character("B".into()),
+                Code::KeyB,
+                Modifiers::ALT | Modifiers::SHIFT,
+                mode,
+                false,
+            ),
+            None
+        );
+        // Named keys (such as Option+Backspace) keep ESC prefixing even when
+        // Option composes printable characters.
+        assert_eq!(
+            key_to_bytes(
+                &Key::Named(NamedKey::Backspace),
+                Code::Backspace,
+                Modifiers::ALT,
+                mode,
+                false,
+            ),
+            Some(b"\x1b\x7f".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(
+                &Key::Named(NamedKey::Backspace),
+                Code::Backspace,
+                Modifiers::ALT,
+                mode,
+                true,
+            ),
+            Some(b"\x1b\x7f".to_vec())
         );
     }
 }

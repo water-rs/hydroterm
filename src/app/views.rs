@@ -199,6 +199,14 @@ impl View for PaneLeaf {
                     Some(CloseScope::Pane) | None => Str::from("Close terminal?"),
                 })
                 .computed();
+            let close_action_label = self
+                .session
+                .pending_close
+                .map(|opt| match opt.map(|(_, scope)| scope) {
+                    Some(CloseScope::Quit) => Str::from("Quit"),
+                    _ => Str::from("Close"),
+                })
+                .computed();
             let close_msg = self
                 .session
                 .pending_close
@@ -210,37 +218,59 @@ impl View for PaneLeaf {
             let pending_clip = session.0.pending_clipboard_read.clone();
 
             let search_focus = session.0.search_field_focus.clone();
+            let search_chrome = self.state.chrome.clone();
             let bar = AnyView::new(when(open, move || {
-                hstack((
-                    field("find in buffer", &query)
-                        .focused(&search_focus, ())
-                        .on_key_press(|press: KeyPress, s: PaneSession| match press.key() {
-                            Key::Named(NamedKey::Enter) => {
-                                s.push_action(TermAction::NavigateSearch(
-                                    if press.modifiers().contains(Modifiers::SHIFT) {
-                                        -1
-                                    } else {
-                                        1
-                                    },
-                                ));
-                                KeyHandling::Handled
-                            }
-                            Key::Named(NamedKey::Escape) => {
-                                s.push_action(TermAction::EndSearch);
-                                KeyHandling::Handled
-                            }
-                            _ => KeyHandling::Ignored,
-                        }),
-                    text(status.clone()).muted(),
-                    text("\u{2191}")
-                        .on_tap(|s: PaneSession| s.push_action(TermAction::NavigateSearch(-1))),
-                    text("\u{2193}")
-                        .on_tap(|s: PaneSession| s.push_action(TermAction::NavigateSearch(1))),
+                let bar_bg = Color::from_signal(search_chrome.map(|c| c.bar_bg));
+                let bar_border = Color::from_signal(search_chrome.map(|c| c.border));
+                let muted_fg = Color::from_signal(search_chrome.map(|c| c.tab_muted_fg));
+                vstack((
+                    hstack((
+                        field("Find in buffer", &query)
+                            .focused(&search_focus, ())
+                            .on_key_press(|press: KeyPress, s: PaneSession| match press.key() {
+                                Key::Named(NamedKey::Enter) => {
+                                    s.push_action(TermAction::NavigateSearch(
+                                        if press.modifiers().contains(Modifiers::SHIFT) {
+                                            -1
+                                        } else {
+                                            1
+                                        },
+                                    ));
+                                    KeyHandling::Handled
+                                }
+                                Key::Named(NamedKey::Escape) => {
+                                    s.push_action(TermAction::EndSearch);
+                                    KeyHandling::Handled
+                                }
+                                _ => KeyHandling::Ignored,
+                            })
+                            .max_width(320.0),
+                        text(status.clone()).caption().foreground(muted_fg.clone()),
+                        Spacer::flexible(),
+                        button("\u{2191}")
+                            .borderless()
+                            .action(|s: PaneSession| s.push_action(TermAction::NavigateSearch(-1)))
+                            .a11y_label("Previous match")
+                            .tooltip("Previous match (Shift+Enter)"),
+                        button("\u{2193}")
+                            .borderless()
+                            .action(|s: PaneSession| s.push_action(TermAction::NavigateSearch(1)))
+                            .a11y_label("Next match")
+                            .tooltip("Next match (Enter)"),
+                        button("\u{00d7}")
+                            .borderless()
+                            .action(|s: PaneSession| s.push_action(TermAction::EndSearch))
+                            .a11y_label("Close search")
+                            .tooltip("Close search (Esc)"),
+                    ))
+                    .spacing(6.0)
+                    .padding_horizontal(10.0)
+                    .padding_vertical(4.0)
+                    .background(bar_bg)
+                    .on_tap(|app: AppState, s: PaneSession| app.refocus(s.0.id)),
+                    Frame::new(bar_border).height(1.0).max_width(f32::INFINITY),
                 ))
-                .spacing(6.0)
-                .padding_horizontal(8.0)
-                .padding_vertical(4.0)
-                .on_tap(|app: AppState, s: PaneSession| app.refocus(s.0.id))
+                .spacing(0.0)
             }));
 
             let session_id = session.0.id;
@@ -412,9 +442,12 @@ impl View for PaneLeaf {
                     .action(DialogAction::cancel("Cancel", move |app: AppState| {
                         app.cancel_close_prompt(close_session_cancel.0.id);
                     }))
-                    .action(DialogAction::destructive("Close", move |app: AppState| {
-                        app.confirm_close(close_session_ok.0.id);
-                    })),
+                    .action(DialogAction::destructive(
+                        close_action_label,
+                        move |app: AppState| {
+                            app.confirm_close(close_session_ok.0.id);
+                        },
+                    )),
             )
             .dialog(
                 Dialog::new(&pending_clip, "Allow clipboard access?")
@@ -715,14 +748,38 @@ pub fn tabs_view(state: AppState) -> impl View {
         let state = state.clone();
         move || palette_view(state.clone())
     }));
+    let settings_overlay = AnyView::new(when(state.settings_open.clone(), {
+        let state = state.clone();
+        move || settings_view(state.clone())
+    }));
 
     let show_strip = zip(
         zip(state.tab_count.clone(), state.tab_bar_min.clone()),
         state.tab_bar_forced.clone(),
     )
     .map(|((count, min), forced)| forced.unwrap_or(count >= min));
+    let top_bleed_bg = Color::from_signal(zip(state.chrome.clone(), show_strip.clone()).map(
+        |(chrome, shown)| {
+            if shown {
+                chrome.bar_bg
+            } else {
+                chrome.titlebar_bg
+            }
+        },
+    ));
+    // In `FullSizeContentView` (macOS), the window's top safe-area inset is the
+    // transparent native titlebar band (~28pt). Extending a zero-height header
+    // strip's background through `EdgeSet::TOP` paints the titlebar band with
+    // the exact terminal/tab-bar palette color (including under translucent
+    // blur) without double-compositing over the terminal canvas below.
+    let titlebar_bleed = Spacer::new(0.0)
+        .max_width(f32::INFINITY)
+        .background(top_bleed_bg.ignore_safe_area(EdgeSet::TOP));
+
+    let new_tab_hovered = binding(false);
     let strip_bar = when(show_strip, {
         let state = state.clone();
+        let new_tab_hovered = new_tab_hovered.clone();
         move || {
             let strip = {
                 let app = state.clone();
@@ -730,69 +787,96 @@ pub fn tabs_view(state: AppState) -> impl View {
                     let app = app.clone();
                     let tab_id = tab.id;
                     let active = app.selected.equal_to(tab_id);
+                    let hovered = binding(false);
                     let label_color = Color::from_signal(
-                        zip(
-                            active.select(Color::new(Accent), Color::new(MutedForeground)),
-                            app.titlebar_fg.clone(),
-                        )
-                        .map(|(base, over)| {
-                            over.map(|c| Color::srgb(c.r, c.g, c.b)).unwrap_or(base)
+                        zip(active.clone(), app.chrome.clone()).map(|(is_active, chrome)| {
+                            if is_active {
+                                chrome.tab_fg
+                            } else {
+                                chrome.tab_muted_fg
+                            }
                         }),
                     );
-                    let indicator_color = Color::from_signal(
-                        active.select(Color::new(Accent), Color::new(Background)),
+                    let pill_bg = Color::from_signal(
+                        zip(zip(active.clone(), hovered.clone()), app.chrome.clone()).map(
+                            |((is_active, is_hovered), chrome)| {
+                                if is_active {
+                                    chrome.tab_active_bg
+                                } else if is_hovered {
+                                    chrome.tab_hover_bg
+                                } else {
+                                    Color::srgb(0, 0, 0).with_opacity(0.0)
+                                }
+                            },
+                        ),
                     );
-                    let hovered = binding(false);
-                    let hover_bg = zip(active.clone(), hovered.clone()).map(|(a, h)| {
-                        Color::new(Foreground).with_opacity(0.08 * f32::from(h && !a))
-                    });
-                    vstack((
+                    let pill_border = Color::from_signal(
+                        zip(active.clone(), app.chrome.clone()).map(|(is_active, chrome)| {
+                            if is_active {
+                                chrome.border
+                            } else {
+                                Color::srgb(0, 0, 0).with_opacity(0.0)
+                            }
+                        }),
+                    );
+                    let accent_color = Color::from_signal(app.chrome.map(|c| c.accent));
+                    let close_fg = Color::from_signal(app.chrome.map(|c| c.tab_muted_fg));
+                    let show_close = zip(active.clone(), hovered.clone())
+                        .map(|(a, h)| if a || h { 1.0_f32 } else { 0.0_f32 });
+                    hstack((
                         hstack((
-                            hstack((
-                                when(tab.activity.clone(), || text("●").foreground(Accent)),
-                                when(tab.badge.clone(), || text("🔔")),
-                                text(tab.title.clone())
-                                    .font(Font::from(Body).family(app.title_font_family.clone()))
-                                    .foreground(label_color),
-                            ))
+                            when(tab.activity.clone(), {
+                                let accent_color = accent_color.clone();
+                                move || text("●").caption().foreground(accent_color.clone())
+                            }),
+                            when(tab.badge.clone(), || text("🔔").caption()),
+                            text(tab.title.clone())
+                                .font(Font::from(Body).family(app.title_font_family.clone()))
+                                .caption()
+                                .foreground(label_color),
+                        ))
+                        .spacing(5.0)
+                        .gesture(
+                            gesture::TapGesture::new().buttons(
+                                gesture::PointerButtons::PRIMARY | gesture::PointerButtons::MIDDLE,
+                            ),
+                            move |event: gesture::TapEvent, app: AppState| {
+                                if event.button() == gesture::PointerButton::Middle {
+                                    app.try_close_tab(tab_id);
+                                } else {
+                                    app.selected.set(tab_id);
+                                }
+                            },
+                        )
+                        .a11y_role(AccessibilityRole::Tab)
+                        .a11y_label(tab.title.clone())
+                        .a11y_state(active.map(|a| AccessibilityState::new().selected(a))),
+                        text("×")
+                            .caption()
+                            .foreground(close_fg)
+                            .opacity(show_close)
+                            .padding_horizontal(4.0)
+                            .padding_vertical(2.0)
+                            .a11y_label("Close tab")
+                            .a11y_role(AccessibilityRole::Button)
                             .gesture(
                                 gesture::TapGesture::new().buttons(
                                     gesture::PointerButtons::PRIMARY
                                         | gesture::PointerButtons::MIDDLE,
                                 ),
-                                move |event: gesture::TapEvent, app: AppState| {
-                                    if event.button() == gesture::PointerButton::Middle {
-                                        app.try_close_tab(tab_id);
-                                    } else {
-                                        app.selected.set(tab_id);
-                                    }
+                                move |_: gesture::TapEvent, app: AppState| {
+                                    app.try_close_tab(tab_id)
                                 },
                             )
-                            .a11y_role(AccessibilityRole::Tab)
-                            .a11y_label(tab.title.clone())
-                            .a11y_state(active.map(|a| AccessibilityState::new().selected(a))),
-                            text("×")
-                                .muted()
-                                .padding_with([3.0, 0.0, 4.0, 4.0])
-                                .a11y_label("Close tab")
-                                .a11y_role(AccessibilityRole::Button)
-                                .gesture(
-                                    gesture::TapGesture::new().buttons(
-                                        gesture::PointerButtons::PRIMARY
-                                            | gesture::PointerButtons::MIDDLE,
-                                    ),
-                                    move |_: gesture::TapEvent, app: AppState| {
-                                        app.try_close_tab(tab_id)
-                                    },
-                                )
-                                .tooltip("Close tab"),
-                        ))
-                        .padding_with([4.0, 0.0, 8.0, 4.0]),
-                        Frame::new(indicator_color).height(3.0),
+                            .tooltip("Close tab"),
                     ))
-                    .spacing(0.0)
-                    .height(TAB_STRIP_HEIGHT)
-                    .background(Color::from_signal(hover_bg))
+                    .spacing(4.0)
+                    .padding_horizontal(10.0)
+                    .height(TAB_STRIP_HEIGHT - 8.0)
+                    .background(RoundedRectangle::new(6.0).fill(pill_bg))
+                    .border(pill_border, 1.0)
+                    .clip(RoundedRectangle::new(6.0))
+                    .padding_vertical(4.0)
                     .state(&hovered)
                     .on_hover_enter(|State(h): State<Binding<bool>>| h.set(true))
                     .on_hover_exit(|State(h): State<Binding<bool>>| h.set(false))
@@ -805,24 +889,43 @@ pub fn tabs_view(state: AppState) -> impl View {
                         move |_: gesture::TapEvent, app: AppState| app.try_close_tab(tab_id),
                     )
                 })
+                .spacing(4.0)
             };
-            hstack((
-                strip.a11y_role(AccessibilityRole::TabList),
-                text("+")
-                    .muted()
-                    .padding_horizontal(4.0)
-                    .height(TAB_STRIP_HEIGHT)
-                    .a11y_label("New tab")
-                    .a11y_role(AccessibilityRole::Button)
-                    .on_tap(|app: AppState| _ = app.new_tab())
-                    .tooltip("New tab"),
+            let new_tab_bg = Color::from_signal(
+                zip(new_tab_hovered.clone(), state.chrome.clone()).map(|(h, chrome)| {
+                    if h {
+                        chrome.tab_hover_bg
+                    } else {
+                        Color::srgb(0, 0, 0).with_opacity(0.0)
+                    }
+                }),
+            );
+            let new_tab_fg = Color::from_signal(state.chrome.map(|c| c.tab_muted_fg));
+            let bar_bg = Color::from_signal(state.chrome.map(|c| c.bar_bg));
+            let bar_border = Color::from_signal(state.chrome.map(|c| c.border));
+            vstack((
+                hstack((
+                    strip.a11y_role(AccessibilityRole::TabList),
+                    text("+")
+                        .foreground(new_tab_fg)
+                        .size(24.0, 24.0)
+                        .background(RoundedRectangle::new(6.0).fill(new_tab_bg))
+                        .state(&new_tab_hovered)
+                        .on_hover_enter(|State(h): State<Binding<bool>>| h.set(true))
+                        .on_hover_exit(|State(h): State<Binding<bool>>| h.set(false))
+                        .a11y_label("New tab")
+                        .a11y_role(AccessibilityRole::Button)
+                        .on_tap(|app: AppState| _ = app.new_tab())
+                        .tooltip("New tab"),
+                    Spacer::flexible(),
+                ))
+                .spacing(6.0)
+                .padding_horizontal(8.0)
+                .height(TAB_STRIP_HEIGHT)
+                .background(bar_bg),
+                Frame::new(bar_border).height(1.0).max_width(f32::INFINITY),
             ))
-            .spacing(4.0)
-            .padding()
-            .background(Color::from_signal(state.titlebar_bg.map(|o| {
-                o.map(|c| Color::srgb(c.r, c.g, c.b))
-                    .unwrap_or(Color::srgb_hex("#000000").with_opacity(0.0))
-            })))
+            .spacing(0.0)
         }
     });
 
@@ -836,20 +939,13 @@ pub fn tabs_view(state: AppState) -> impl View {
         .max_height(f32::INFINITY)
     };
 
-    let sheet_state = state.clone();
-    let dismiss_state = state.clone();
     zstack((
-        vstack((strip_bar, content)).spacing(0.0).leading(),
+        vstack((titlebar_bleed, strip_bar, content))
+            .spacing(0.0)
+            .leading(),
         palette_overlay,
+        settings_overlay,
     ))
-    .sheet(
-        Sheet::new(&state.settings_open, move || {
-            settings_sheet(sheet_state.clone())
-        })
-        .detents([SheetDetent::Medium, SheetDetent::Large])
-        .label("Settings")
-        .on_dismiss(move || dismiss_state.refocus_selected()),
-    )
     .on_key_press(|press: KeyPress, app: AppState| app.dispatch_bind_press(&press))
     // `Window::state` write-back — the runner writes `Closed` on
     // `CloseRequested`; under `StayResident` the

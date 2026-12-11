@@ -1,5 +1,20 @@
 use super::*;
 
+/// Platform-appropriate window style when `window-decoration = true`:
+/// macOS uses `FullSizeContentView` so the transparent titlebar blends
+/// seamlessly into the terminal background instead of drawing an opaque
+/// contrasting bar above it; other platforms use standard `Titled`.
+pub(super) const fn decorated_window_style() -> WindowStyle {
+    #[cfg(target_os = "macos")]
+    {
+        WindowStyle::FullSizeContentView
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WindowStyle::Titled
+    }
+}
+
 pub(super) fn configured_window_background(
     config: &AppConfig,
     palette: &Palette,
@@ -96,7 +111,7 @@ impl AppState {
 
     pub fn toggle_window_decorations(&self) {
         let next = match self.window_style.snapshot() {
-            WindowStyle::Borderless => WindowStyle::Titled,
+            WindowStyle::Borderless => decorated_window_style(),
             _ => WindowStyle::Borderless,
         };
         self.window_style.set(next);
@@ -110,11 +125,11 @@ impl AppState {
             config.background_opacity
         };
         self.background_opacity.set(opacity);
-        self.window_background.set(configured_window_background(
-            config,
-            &self.palette.borrow(),
-            opacity,
-        ));
+        let palette = self.palette.borrow();
+        self.window_background
+            .set(configured_window_background(config, &palette, opacity));
+        self.chrome
+            .set(ChromePalette::from_palette(&palette, config, opacity));
     }
 
     pub fn toggle_background_opacity(&self) {

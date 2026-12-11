@@ -353,8 +353,12 @@ pub struct AppConfig {
     /// `false` never shows the chip.
     pub link_previews: LinkPreviews,
     /// Modifier that must be held for click-to-open-link (Ghostty
-    /// `open-link-modifier`-style); default Control.
+    /// `open-link-modifier`-style); default Super (Command) on macOS, Control
+    /// elsewhere.
     pub open_link_modifier: LinkMod,
+    /// `macos-option-as-alt` — whether macOS Option keys act as Alt for
+    /// printable characters (`false`/`true`/`left`/`right`, default `false`).
+    pub macos_option_as_alt: MacosOptionAsAlt,
     /// Multi-click (word/line select) timing window in milliseconds.
     pub click_interval: u64,
     /// Invert the selected cells' foreground/background (Ghostty
@@ -545,8 +549,8 @@ pub struct AppConfig {
     /// non-key-bytes paths; `scroll-to-bottom = keystroke` covers key bytes).
     pub scroll_to_cursor: bool,
     /// `tab-bar-min-tabs` — hide the tab strip while fewer than this many
-    /// tabs exist (Ghostty `window-show-tab-bar = auto` ⇔ 2). Default 1
-    /// = always show.
+    /// tabs exist (Ghostty `window-show-tab-bar = auto` ⇔ 2). Default 2
+    /// = auto (show only when 2+ tabs exist).
     pub tab_bar_min_tabs: usize,
     /// `word-select-chars` — characters that terminate a word for
     /// double-click selection (alacritty `semantic_escape_chars`
@@ -728,7 +732,12 @@ impl Default for AppConfig {
             window_height: 0.0,
             window_x: None,
             window_y: None,
-            open_link_modifier: LinkMod::Ctrl,
+            open_link_modifier: if cfg!(target_os = "macos") {
+                LinkMod::Super
+            } else {
+                LinkMod::Ctrl
+            },
+            macos_option_as_alt: MacosOptionAsAlt::False,
             click_interval: 400,
             selection_invert: false,
             window_save_state: false,
@@ -784,7 +793,7 @@ impl Default for AppConfig {
             split_inherit_working_directory: true,
             inherit_font_size: true,
             scroll_to_cursor: true,
-            tab_bar_min_tabs: 1,
+            tab_bar_min_tabs: 2,
             link_url: true,
             link_hover: true,
             link_osc8: true,
