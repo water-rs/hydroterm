@@ -46,17 +46,17 @@ impl InputState {
     /// characters on this press. Always true off macOS; on macOS, governed by
     /// `macos-option-as-alt` and the currently held Option key(s).
     pub(super) fn option_acts_as_alt(&self, mods: Modifiers) -> bool {
-        if !mods.contains(Modifiers::ALT) {
-            return false;
-        }
         #[cfg(not(target_os = "macos"))]
         {
-            true
+            mods.contains(Modifiers::ALT)
         }
         #[cfg(target_os = "macos")]
         {
-            let pref = self.app.config(|c| c.macos_option_as_alt);
-            pref.matches_held(&self.held_mod_codes.borrow())
+            mods.contains(Modifiers::ALT)
+                && self
+                    .app
+                    .config(|c| c.macos_option_as_alt)
+                    .matches_held(&self.held_mod_codes.borrow())
         }
     }
 
