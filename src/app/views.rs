@@ -772,8 +772,10 @@ pub fn tabs_view(state: AppState) -> impl View {
         .max_width(f32::INFINITY)
         .background(top_bleed_bg.ignore_safe_area(EdgeSet::TOP));
 
+    let new_tab_hovered = binding(false);
     let strip_bar = when(show_strip, {
         let state = state.clone();
+        let new_tab_hovered = new_tab_hovered.clone();
         move || {
             let strip = {
                 let app = state.clone();
@@ -885,7 +887,6 @@ pub fn tabs_view(state: AppState) -> impl View {
                 })
                 .spacing(4.0)
             };
-            let new_tab_hovered = binding(false);
             let new_tab_bg = Color::from_signal(
                 zip(new_tab_hovered.clone(), state.chrome.clone()).map(|(h, chrome)| {
                     if h {
