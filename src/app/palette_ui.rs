@@ -22,6 +22,14 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         name: "Close Pane / Tab",
+        #[cfg(target_os = "macos")]
+        action: TermAction::CloseSurface,
+        #[cfg(not(target_os = "macos"))]
+        action: TermAction::CloseTab,
+    },
+    #[cfg(target_os = "macos")]
+    PaletteItem {
+        name: "Close Tab",
         action: TermAction::CloseTab,
     },
     PaletteItem {
@@ -467,26 +475,22 @@ impl AppState {
     }
 }
 
-/// Command-palette card geometry: an M3 elevated dialog treatment —
-/// `surface-container-high` fill, elevation Level 3, the 28dp dialog
-/// corner radius, and the `scrim` role at M3's 0.32 opacity dimming the
-/// whole window behind the card. The card keeps its own width (the M3
-/// dialog maximum, 560) centered near the top of the window; its height
-/// follows the visible result count up to a maximum, past which the
-/// result `List` scrolls.
-pub(super) const PALETTE_CARD_WIDTH: f32 = 560.0;
-pub(super) const PALETTE_CARD_RADIUS: f32 = 28.0;
+/// Command-palette card geometry: a restrained desktop overlay card with crisp
+/// corner radius, subtle border, and compact result rows centered near the top
+/// of the window over a dimmed scrim.
+pub(super) const PALETTE_CARD_WIDTH: f32 = 520.0;
+pub(super) const PALETTE_CARD_RADIUS: f32 = 12.0;
 /// Field + padding share of the card's fixed chrome height.
-pub(super) const PALETTE_CHROME_H: f32 = 88.0;
-/// Height budget per visible result row (measured list-row pitch).
-pub(super) const PALETTE_ROW_H: f32 = 60.0;
-pub(super) const PALETTE_CARD_MAX_H: f32 = 440.0;
+pub(super) const PALETTE_CHROME_H: f32 = 72.0;
+/// Height budget per visible result row.
+pub(super) const PALETTE_ROW_H: f32 = 40.0;
+pub(super) const PALETTE_CARD_MAX_H: f32 = 420.0;
 /// Distance between the window's top edge and the card's.
-pub(super) const PALETTE_TOP_OFFSET: f32 = 72.0;
-/// `scrim` role opacity — M3 `SCRIM_OPACITY` (`theme::colors`, private).
-pub(super) const PALETTE_SCRIM_OPACITY: f32 = 0.32;
+pub(super) const PALETTE_TOP_OFFSET: f32 = 48.0;
+/// Scrim dim opacity behind floating overlays.
+pub(super) const PALETTE_SCRIM_OPACITY: f32 = 0.36;
 
-/// The palette overlay: a content-sized M3 card (field + filtered action
+/// The palette overlay: a content-sized desktop card (field + filtered action
 /// list) centered near the top over a window-wide scrim. Up/Down moves
 /// the selection (the surface's key path), Enter runs the selected
 /// match; a row tap runs it directly.
@@ -509,8 +513,9 @@ pub(super) fn palette_view(state: AppState) -> impl View {
                 hstack((
                     text(name.clone()).foreground(Foreground),
                     Spacer::flexible(),
-                    text(chord.clone()).muted(),
+                    text(chord.clone()).caption().muted(),
                 ))
+                .padding_horizontal(10.0)
             }
         }))
         .action(move |app: AppState| app.run_palette_at(i))
@@ -519,7 +524,7 @@ pub(super) fn palette_view(state: AppState) -> impl View {
     .scroll_controller(&state.palette_scroll);
 
     let card = vstack((
-        field("type a command", &state.palette_query)
+        field("Type a command…", &state.palette_query)
             .on_submit(|app: AppState| {
                 app.run_palette_at(app.palette_sel.snapshot().unwrap_or(0));
                 app.refocus_selected();
@@ -544,11 +549,12 @@ pub(super) fn palette_view(state: AppState) -> impl View {
             }),
         list,
     ))
-    .spacing(4.0)
-    .padding()
+    .spacing(6.0)
+    .padding_with(12.0)
     .max_width(PALETTE_CARD_WIDTH)
     .max_height(card_max_h)
     .background(RoundedRectangle::new(PALETTE_CARD_RADIUS).fill(Surface))
+    .border(Color::new(Border), 1.0)
     .clip(RoundedRectangle::new(PALETTE_CARD_RADIUS))
     .floating()
     .on_tap(|app: AppState| app.refocus_selected())
@@ -568,31 +574,44 @@ pub(super) fn palette_view(state: AppState) -> impl View {
     ))
 }
 
-/// Settings sheet content presented via `.sheet(Sheet::new(...))`.
-pub(super) fn settings_sheet(state: AppState) -> impl View {
+/// Centered desktop Settings modal card (replaces a mobile bottom sheet so
+/// controls and `Cancel`/`Apply` never clip against the bottom window edge).
+pub(super) fn settings_view(state: AppState) -> impl View {
     let theme_items: Vec<PickerItem<usize>> = THEME_CHOICES
         .iter()
         .enumerate()
         .map(|(i, name)| text(*name).tag(i))
         .collect();
-    vstack((
-        text("Settings").foreground(Foreground),
+    let card = vstack((
+        text("Settings").headline().foreground(Foreground),
+        Divider,
         stepper(text!("Font size  {v}", v = state.set_font), &state.set_font),
         picker("Theme", theme_items, &state.set_theme),
         toggle("Cursor blink", &state.set_blink),
+        Divider,
         hstack((
             Spacer::flexible(),
-            button("Cancel")
-                .bordered()
-                .action(|dismiss: Dismiss| dismiss.dismiss()),
+            button("Cancel").bordered().action(|app: AppState| {
+                app.settings_open.set(false);
+                app.refocus_selected();
+            }),
             button("Apply")
                 .bordered_prominent()
-                .action(|app: AppState| app.apply_settings()),
+                .action(|app: AppState| {
+                    app.apply_settings();
+                    app.refocus_selected();
+                }),
         ))
         .spacing(8.0),
     ))
     .spacing(12.0)
-    .padding()
+    .leading()
+    .padding_with(20.0)
+    .max_width(420.0)
+    .background(RoundedRectangle::new(PALETTE_CARD_RADIUS).fill(Surface))
+    .border(Color::new(Border), 1.0)
+    .clip(RoundedRectangle::new(PALETTE_CARD_RADIUS))
+    .floating()
     .on_key_press(|press: KeyPress, app: AppState| match press.key() {
         Key::Named(NamedKey::Enter) => {
             app.apply_settings();
@@ -606,4 +625,16 @@ pub(super) fn settings_sheet(state: AppState) -> impl View {
         }
         _ => KeyHandling::Ignored,
     })
+    .position_in(UnitPoint::CENTER)
+    .anchor(UnitPoint::CENTER);
+    absolute((
+        Color::new(Scrim)
+            .with_opacity(PALETTE_SCRIM_OPACITY)
+            .on_tap(|app: AppState| {
+                app.settings_open.set(false);
+                app.refocus_selected();
+            })
+            .a11y_hidden(true),
+        card,
+    ))
 }

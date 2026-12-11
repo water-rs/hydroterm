@@ -124,6 +124,8 @@ mod tests;
 use actions::*;
 pub(crate) use bell::dump_grid_ansi;
 use bell::*;
+#[cfg(test)]
+pub(crate) use search::format_search_status;
 use search::*;
 
 /// One terminal surface — the construction-time bundle of everything a

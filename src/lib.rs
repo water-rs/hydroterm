@@ -220,33 +220,54 @@ fn menus() -> impl MenuBarView {
     )
 }
 
-/// The M3 style for `run()`/`water run`: `window-theme = ghostty` seeds
-/// Material You from the terminal's own background so the chrome wears
-/// the terminal palette (reference `ghostty` value); everything else
-/// takes the baseline dynamic style that follows `Theme::color_scheme`.
-/// Seeding happens once at launch — a reload into `ghostty` only flips
-/// the light/dark scheme until restart.
-pub fn material_style() -> hydrolysis_m3::Material3 {
-    let watcher = crate::config::ConfigWatcher::new(None);
-    let config = &watcher.config;
-    if matches!(config.window_theme, crate::config::WindowTheme::Ghostty) {
-        let bg = config.resolve_theme().background;
-        let argb = hydrolysis_m3::Argb(
-            0xff << 24 | u32::from(bg.r) << 16 | u32::from(bg.g) << 8 | u32::from(bg.b),
-        );
-        let dark = (0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.0722 * f64::from(bg.b))
-            < 127.5;
-        hydrolysis_m3::Material3::with_seed_mode(
-            argb,
-            if dark {
-                hydrolysis_m3::MaterialColorMode::Dark
-            } else {
-                hydrolysis_m3::MaterialColorMode::Light
-            },
-        )
-    } else {
-        hydrolysis_m3::Material3::defaults()
+/// Extract `--config PATH` from process arguments without executing one-shot
+/// `+action` commands, so `material_style()` reads the same config as `app()`.
+fn cli_config_path() -> Option<std::path::PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => return args.next().map(std::path::PathBuf::from),
+            "-e" | "--" => break,
+            _ => {}
+        }
     }
+    None
+}
+
+/// The M3 style for `run()`/`water run`: seeds Material 3 from the active
+/// terminal theme so native overlays, text fields, toggles, and buttons
+/// harmonize with the terminal palette instead of defaulting to lavender.
+/// Reads `--config` when supplied so custom-config launches match immediately.
+pub fn material_style() -> hydrolysis_m3::Material3 {
+    let watcher = crate::config::ConfigWatcher::new(cli_config_path());
+    let config = &watcher.config;
+    let theme = config.resolve_theme();
+    let seed = if matches!(config.window_theme, crate::config::WindowTheme::Ghostty) {
+        theme.background
+    } else {
+        theme.accent
+    };
+    let argb = hydrolysis_m3::Argb(
+        0xff << 24 | u32::from(seed.r) << 16 | u32::from(seed.g) << 8 | u32::from(seed.b),
+    );
+    let bg = theme.background;
+    let dark = match config.window_theme {
+        crate::config::WindowTheme::Light => false,
+        crate::config::WindowTheme::Dark => true,
+        crate::config::WindowTheme::Auto
+        | crate::config::WindowTheme::Ghostty
+        | crate::config::WindowTheme::System => {
+            (0.2126 * f64::from(bg.r) + 0.7152 * f64::from(bg.g) + 0.0722 * f64::from(bg.b)) < 127.5
+        }
+    };
+    hydrolysis_m3::Material3::with_seed_mode(
+        argb,
+        if dark {
+            hydrolysis_m3::MaterialColorMode::Dark
+        } else {
+            hydrolysis_m3::MaterialColorMode::Light
+        },
+    )
 }
 
 /// The `hydroterm` binary's entry: identical to the generated backend's

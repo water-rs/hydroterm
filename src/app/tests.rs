@@ -1,6 +1,7 @@
 use super::{
     AppState, Instance, PALETTE_ITEMS, PaneTab, SplitDir, SplitNode, WindowState, WindowStyle,
-    auto_split_dir, binding, builtin_palette_row, quit_delay_expired, shortcut_key,
+    auto_split_dir, binding, builtin_palette_row, decorated_window_style, quit_delay_expired,
+    shortcut_key,
 };
 use crate::keys::{TermAction, action_chord, default_action_shortcut, tab_chord};
 use keyboard_types::{Code, Modifiers};
@@ -99,9 +100,10 @@ fn window_decorations_toggle_is_window_local() {
     let other = AppState::new_inner(None, None, false, instance, None);
     let configured = app.config(|c| c.window_decoration);
     let other_style = other.window_style.snapshot();
+    let decorated = decorated_window_style();
     for (initial, toggled) in [
-        (WindowStyle::Titled, WindowStyle::Borderless),
-        (WindowStyle::Borderless, WindowStyle::Titled),
+        (decorated, WindowStyle::Borderless),
+        (WindowStyle::Borderless, decorated),
     ] {
         app.window_style.set(initial);
         app.run_palette_action(crate::keys::TermAction::ToggleWindowDecorations);
@@ -298,6 +300,23 @@ fn focus_navigates_directionally() {
     // Edges: past the right/bottom of the layout there is no neighbor.
     assert_eq!(t.neighbor(2, true, true), None);
     assert_eq!(t.neighbor(2, false, true), None);
+}
+
+#[test]
+fn search_status_formats_active_index_and_empty_states() {
+    use crate::surface::format_search_status;
+    assert_eq!(format_search_status("", 0, 0), "");
+    assert_eq!(format_search_status("needle", 0, 0), "No matches");
+    assert_eq!(format_search_status("needle", 0, 1), "1/1");
+    assert_eq!(format_search_status("needle", 2, 7), "3/7");
+}
+
+#[test]
+fn decorated_window_style_matches_platform_chrome_contract() {
+    #[cfg(target_os = "macos")]
+    assert_eq!(decorated_window_style(), WindowStyle::FullSizeContentView);
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(decorated_window_style(), WindowStyle::Titled);
 }
 
 /// A split seeds both children at half the parent's measured slot
