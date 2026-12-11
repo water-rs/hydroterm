@@ -42,13 +42,16 @@ fn font_key(face: &FontFace) -> (usize, u32) {
 }
 
 /// Families asked for first, in preference order. Everything they cannot
-/// cover — box drawing, CJK, emoji — falls back through the host provider's
-/// own cascade rather than a hand-rolled face list.
+/// cover — CJK, emoji, symbols — falls back through the host provider's
+/// own cascade rather than a hand-rolled face list (box drawing, block
+/// elements, and Braille are drawn procedurally in `crate::boxdraw`).
 const PRIMARY_FAMILIES: &[&str] = &[
     "JetBrains Mono",
     "Fira Code",
     "Cascadia Code",
     "Source Code Pro",
+    "SF Mono",
+    "Menlo",
     "DejaVu Sans Mono",
     "Liberation Mono",
     "monospace",
@@ -542,6 +545,37 @@ pub(crate) fn test_font_collection() -> FontCollection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Default `AppConfig::font_family` is empty so `TermFonts::load` walks
+    /// `PRIMARY_FAMILIES` instead of short-circuiting to generic `monospace`.
+    #[test]
+    fn default_config_resolves_primary_families() {
+        let cfg = crate::config::AppConfig::default();
+        assert!(
+            cfg.font_family.is_empty(),
+            "default font_family should be empty for auto-resolution, got {:?}",
+            cfg.font_family
+        );
+        let collection = test_font_collection();
+        let expected_named = PRIMARY_FAMILIES
+            .iter()
+            .copied()
+            .find(|name| *name != "monospace" && collection.has_family(name));
+        let fonts = TermFonts::load(collection, cfg.font_size, &cfg.font_family);
+        match expected_named {
+            Some(name) => assert_eq!(
+                fonts.family.first(),
+                Some(&FontFamilyName::named(name)),
+                "expected first installed PRIMARY_FAMILIES entry ({name}), got {:?}",
+                fonts.family
+            ),
+            None => assert_eq!(
+                fonts.family.first(),
+                Some(&FontFamilyName::generic(GenericFontFamily::Monospace)),
+                "expected generic monospace fallback when no PRIMARY_FAMILIES font is installed"
+            ),
+        }
+    }
 
     /// The resolved family is a stack ending in the generic emoji family, so
     /// clustered emoji (ZWJ sequences, flags, keycaps) prefer the color

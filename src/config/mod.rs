@@ -35,8 +35,8 @@ use waterui::color::ColorScheme::Light;
 pub struct AppConfig {
     pub font_size: f32,
     /// Comma-joined fallback chain: the first `font-family` line is the
-    /// primary, each repeat appends (Ghostty repeatable key).
-    /// `TermFonts::load` resolves the list in order.
+    /// primary, each repeat appends (Ghostty repeatable key). Empty = auto-
+    /// resolve `TermFonts`'s built-in monospace preference list.
     pub font_family: String,
     /// Whether any `font-family` line has been seen this parse — drives
     /// repeat-append (parse-time only; not serialized).
@@ -620,7 +620,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             font_size: 13.0,
-            font_family: "monospace".to_string(),
+            font_family: String::new(),
             font_family_set: false,
             font_family_bold: None,
             font_family_italic: None,

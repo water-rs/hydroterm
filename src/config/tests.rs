@@ -1793,6 +1793,7 @@ mod key_table_tests {
     fn template_values_parse_to_documented_defaults() {
         let (cfg, errs) = AppConfig::parse(TEMPLATE);
         assert!(errs.is_empty(), "template produced errors: {errs:?}");
+        assert!(cfg.font_family.is_empty());
         assert_eq!(cfg.term, "xterm-256color");
         assert_eq!(cfg.window_padding_x, 0.0);
         assert_eq!(cfg.window_padding_y, 0.0);

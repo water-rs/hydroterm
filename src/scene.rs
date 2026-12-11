@@ -1,7 +1,7 @@
 //! Turn the terminal grid into `waterui::canvas::Cx` commands: background runs,
-//! glyph runs with font fallback + ligature shaping, decorations (underline
-//! variants, strikethrough), the selection overlay, the cursor, and the
-//! scrollbar.
+//! glyph runs with font fallback + ligature shaping, procedural box-drawing /
+//! block-element / Braille cells, decorations (underline variants,
+//! strikethrough), the selection overlay, the cursor, and the scrollbar.
 
 use std::sync::Arc;
 
@@ -824,7 +824,9 @@ pub fn draw_term(
 /// Shape one style run through the host's font collection and emit one scene
 /// `GlyphRun` per run the provider split it into. Provider fallback replaces
 /// the old hand-rolled coverage cascade; per-cluster cell anchoring keeps every
-/// glyph at its grid position (ligatures included).
+/// glyph at its grid position (ligatures included). Single-scalar box-drawing,
+/// block-element, and Braille cells are split out and drawn procedurally so
+/// they cover the exact cell geometry without font-metric drift.
 #[allow(clippy::too_many_arguments)]
 fn draw_text_run(
     cx: &mut Cx,
@@ -832,10 +834,42 @@ fn draw_text_run(
     start: usize,
     end: usize,
     style: StyleKey,
-    _row_i: usize,
+    row_i: usize,
     padx: f32,
-    _pady: f32,
+    pady: f32,
     baseline_y: f32,
+    ctx: &mut DrawContext<'_>,
+) {
+    let cw = ctx.fonts.metrics.cell_w;
+    let cell_h = ctx.fonts.metrics.cell_h;
+    let cell_y = row_y(pady, cell_h, row_i);
+    let paint = working(style.fg);
+
+    let mut sub_start = start;
+    for col in start..end {
+        if let Some(ch) = crate::boxdraw::procedural_char(&row[col].text) {
+            if sub_start < col {
+                draw_shaped_subrun(cx, row, sub_start, col, style, padx, baseline_y, paint, ctx);
+            }
+            crate::boxdraw::draw_cell(cx, ch, col_x(padx, cw, col), cell_y, cw, cell_h, paint);
+            sub_start = col + 1;
+        }
+    }
+    if sub_start < end {
+        draw_shaped_subrun(cx, row, sub_start, end, style, padx, baseline_y, paint, ctx);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shaped_subrun(
+    cx: &mut Cx,
+    row: &[CellData],
+    start: usize,
+    end: usize,
+    style: StyleKey,
+    padx: f32,
+    baseline_y: f32,
+    paint: waterui::color::WorkingColor,
     ctx: &mut DrawContext<'_>,
 ) {
     // Sub-run text plus a byte-offset → grid column map the clusters anchor to.
@@ -851,7 +885,6 @@ fn draw_text_run(
 
     let shaped = ctx.fonts.shape_run(&text, style.bold, style.italic);
     let cw = ctx.fonts.metrics.cell_w;
-    let paint = working(style.fg);
     let mut glyphs: Vec<Glyph> = Vec::new();
 
     for run in shaped.runs() {
