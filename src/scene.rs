@@ -16,6 +16,7 @@ use waterui::canvas::{
     Cap, Cx, Extend, Glyph, GlyphRun, GlyphStyle, ImagePattern, ImageSource, Layer,
     Line as CanvasLine, Path, Sampling, StrokeStyle,
 };
+use waterui::color::WorkingColor;
 use waterui::layout::{Affine2, Point as UiPoint, Rect as UiRect, Size as UiSize};
 
 use crate::config::CellColor;
@@ -869,7 +870,7 @@ fn draw_shaped_subrun(
     style: StyleKey,
     padx: f32,
     baseline_y: f32,
-    paint: waterui::color::WorkingColor,
+    paint: WorkingColor,
     ctx: &mut DrawContext<'_>,
 ) {
     // Sub-run text plus a byte-offset → grid column map the clusters anchor to.
