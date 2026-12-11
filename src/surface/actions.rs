@@ -987,26 +987,9 @@ impl SurfaceShared {
     /// (`last_output`, reader-thread recorded). A still-running command
     /// has no `D` — the span runs to the live bottom.
     pub(super) fn last_output_text(&self) -> Option<String> {
-        let span = *self.session.terminal.last_output.lock().unwrap();
-        let (start_abs, end_abs) = span?;
+        let span = (*self.session.terminal.last_output.lock().unwrap())?;
         let mut term = self.session.terminal.term.lock();
-        let history = term.grid().history_size() as i64;
-        let end_abs = end_abs.unwrap_or(history + term.grid().screen_lines() as i64 - 1);
-        if end_abs < start_abs {
-            return None;
-        }
-        let saved = term.selection.take();
-        let start = Point::new(Line((start_abs - history) as i32), Column(0));
-        let last_col = term.grid().columns() - 1;
-        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
-        sel.update(
-            Point::new(Line((end_abs - history) as i32), Column(last_col)),
-            Side::Right,
-        );
-        term.selection = Some(sel);
-        let text = term.selection_to_string();
-        term.selection = saved;
-        text
+        extract_output_text(&mut term, span)
     }
 
     /// Copy the last command's output to the clipboard.
@@ -1173,6 +1156,66 @@ pub(super) fn shell_quote(path: &str) -> String {
         return path.to_string();
     }
     format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+pub(super) fn extract_output_text<T>(
+    term: &mut alacritty_terminal::term::Term<T>,
+    span: crate::terminal::OutputSpan,
+) -> Option<String> {
+    let cols = term.grid().columns();
+    if cols == 0 {
+        return None;
+    }
+    let last_col = cols - 1;
+    let history = term.grid().history_size() as i64;
+    let screen_lines = term.grid().screen_lines() as i64;
+    let min_abs = 0_i64;
+    let max_abs = history + screen_lines - 1;
+
+    let (end_abs, end_col) = match span.end {
+        Some(end) => {
+            if end.col == 0 {
+                // `D` landed at column 0 of the next prompt row (after the
+                // command's trailing newline, or immediately after `C` with no
+                // output). Exclude that prompt row completely.
+                (end.abs_line.checked_sub(1)?, last_col)
+            } else {
+                // Command emitted no trailing newline; `D` arrived on the same
+                // row right after the last output cell.
+                (end.abs_line, (end.col - 1).min(last_col))
+            }
+        }
+        None => (max_abs, last_col),
+    };
+
+    let start_abs = span.start.abs_line;
+    let start_col = span.start.col.min(last_col);
+    if end_abs < start_abs || (end_abs == start_abs && end_col < start_col) {
+        return None;
+    }
+
+    let clamped_start_abs = start_abs.clamp(min_abs, max_abs);
+    let clamped_end_abs = end_abs.clamp(min_abs, max_abs);
+    let clamped_start_col = if clamped_start_abs > start_abs {
+        0
+    } else {
+        start_col
+    };
+
+    let saved = term.selection.take();
+    let start = Point::new(
+        Line((clamped_start_abs - history) as i32),
+        Column(clamped_start_col),
+    );
+    let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+    sel.update(
+        Point::new(Line((clamped_end_abs - history) as i32), Column(end_col)),
+        Side::Right,
+    );
+    term.selection = Some(sel);
+    let text = term.selection_to_string();
+    term.selection = saved;
+    text
 }
 
 pub(super) fn open_url(uri: &str) {
