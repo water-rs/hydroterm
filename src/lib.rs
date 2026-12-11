@@ -15,6 +15,7 @@
 #![allow(unknown_lints)]
 
 mod app;
+mod boxdraw;
 mod config;
 mod fonts;
 mod keys;
