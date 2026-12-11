@@ -81,9 +81,10 @@ pub struct OscScanner {
     buf: Vec<u8>,
     /// Fed bytes not yet taken.
     pending: Vec<u8>,
-    /// Segment ends within `pending`: (end index, is string end).
-    cuts: VecDeque<(usize, bool)>,
-    /// Events produced since the last emitted string segment.
+    /// Segment ends within `pending`: (end index, events produced by the
+    /// string closing at that cut).
+    cuts: VecDeque<(usize, Vec<TapEvent>)>,
+    /// Events accumulated while closing the current string sequence.
     events: Vec<TapEvent>,
 }
 
@@ -107,11 +108,13 @@ impl OscScanner {
             match (prev, self.state) {
                 // A tapped string opens: cut the segment just before its ESC.
                 (State::Esc, State::Osc(_)) | (State::Esc, State::Apc(_)) => {
-                    self.cuts.push_back((self.pending.len() - 2, false));
+                    self.cuts.push_back((self.pending.len() - 2, Vec::new()));
                 }
-                // A tapped string closed: cut right after its terminator.
+                // A tapped string closed: cut right after its terminator and
+                // bind only this string's events to its closing segment.
                 (State::Osc(_), State::Ground) | (State::Apc(_), State::Ground) => {
-                    self.cuts.push_back((self.pending.len(), true));
+                    let events = std::mem::take(&mut self.events);
+                    self.cuts.push_back((self.pending.len(), events));
                 }
                 _ => {}
             }
@@ -127,25 +130,25 @@ impl OscScanner {
     /// the events to dispatch — attached to the segment that completes a
     /// tapped string, when the parser has consumed everything before it.
     pub fn take(&mut self, out: &mut [u8]) -> (usize, Vec<TapEvent>) {
-        while let Some(&(cut, string_end)) = self.cuts.front() {
+        while let Some(&(cut, _)) = self.cuts.front() {
             let n = cut.min(out.len());
             out[..n].copy_from_slice(&self.pending[..n]);
             self.pending.drain(..n);
             for c in self.cuts.iter_mut() {
                 c.0 -= n;
             }
-            if n == cut {
-                self.cuts.pop_front();
-            }
-            if n > 0 {
-                let events = if string_end {
-                    std::mem::take(&mut self.events)
-                } else {
-                    Vec::new()
-                };
+            let events = if n == cut {
+                self.cuts
+                    .pop_front()
+                    .map(|(_, evs)| evs)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if n > 0 || !events.is_empty() {
                 return (n, events);
             }
-            // Zero-length cut at the segment start — pop and continue.
+            // Zero-length cut with no events at the segment start — pop and continue.
         }
         if !self.pending.is_empty() {
             let n = self.pending.len().min(out.len());
@@ -329,11 +332,47 @@ fn parse_redraw(param: &[u8]) -> Option<ShellRedraw> {
     })
 }
 
+/// Local hostname from `gethostname(2)`, trimmed and non-empty.
+fn local_hostname() -> Option<String> {
+    // POSIX `HOST_NAME_MAX` is at most 255 bytes plus NUL terminator.
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = std::str::from_utf8(&buf[..end]).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Accept empty host, `localhost` (ASCII case-insensitive), or a case-insensitive
+/// match against the local hostname (including the short prefix before `.` to
+/// match zsh's `$HOST` against an FQDN like `host.local`).
+fn is_local_host(host: &str, local: Option<&str>) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some(local) = local.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case(local) {
+        return true;
+    }
+    local
+        .split_once('.')
+        .is_some_and(|(short, _)| !short.is_empty() && host.eq_ignore_ascii_case(short))
+}
+
 /// `file://host/path` → decoded path (localhost or matching hostname only).
 fn cwd_from_uri(uri: &[u8]) -> Option<PathBuf> {
     let uri = std::str::from_utf8(uri).ok()?;
     let rest = uri.strip_prefix("file://")?;
     let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !is_local_host(host, local_hostname().as_deref()) {
+        return None;
+    }
     let path = &rest[slash..];
     let mut out = Vec::with_capacity(path.len());
     let bytes = path.as_bytes();
@@ -418,6 +457,25 @@ mod tests {
     }
 
     #[test]
+    fn multiple_strings_in_one_feed_keep_per_segment_events() {
+        let mut s = OscScanner::new();
+        s.feed(b"\x1b]133;C\x07abcde\x1b]133;D;0\x07");
+        let mut out = [0u8; 64];
+
+        let (n1, e1) = s.take(&mut out);
+        assert_eq!(&out[..n1], b"\x1b]133;C\x07");
+        assert!(matches!(e1.as_slice(), [TapEvent::CommandStart]));
+
+        let (n2, e2) = s.take(&mut out);
+        assert_eq!(&out[..n2], b"abcde");
+        assert!(e2.is_empty());
+
+        let (n3, e3) = s.take(&mut out);
+        assert_eq!(&out[..n3], b"\x1b]133;D;0\x07");
+        assert!(matches!(e3.as_slice(), [TapEvent::CommandEnd(Some(0))]));
+    }
+
+    #[test]
     fn osc133_marks() {
         let (ev, _) = scan(b"\x1b]133;A\x07prompt$ \x1b]133;B\x07ls\x1b]133;D;0\x07");
         assert!(matches!(
@@ -485,10 +543,38 @@ mod tests {
 
     #[test]
     fn osc7_cwd() {
-        let (ev, _) = scan(b"\x1b]7;file://devin-box/home/ubuntu/projects%20x\x07");
+        let (ev, _) = scan(b"\x1b]7;file:///home/ubuntu/projects%20x\x07");
         assert!(
             matches!(ev.as_slice(), [TapEvent::Cwd(p)] if p == &PathBuf::from("/home/ubuntu/projects x"))
         );
+
+        let (ev, _) = scan(b"\x1b]7;file://LOCALHOST/tmp/a%20b\x07");
+        assert!(matches!(ev.as_slice(), [TapEvent::Cwd(p)] if p == &PathBuf::from("/tmp/a b")));
+
+        if let Some(local) = local_hostname() {
+            let seq = format!("\x1b]7;file://{local}/tmp/local\x07");
+            let (ev, _) = scan(seq.as_bytes());
+            assert!(
+                matches!(ev.as_slice(), [TapEvent::Cwd(p)] if p == &PathBuf::from("/tmp/local"))
+            );
+        }
+
+        let (ev, _) = scan(b"\x1b]7;file://other-host.example/tmp\x07");
+        assert!(ev.is_empty(), "foreign OSC 7 host must be rejected: {ev:?}");
+    }
+
+    #[test]
+    fn osc7_host_validation() {
+        assert!(is_local_host("", Some("macbook.local")));
+        assert!(is_local_host("localhost", Some("macbook.local")));
+        assert!(is_local_host("LocalHost", None));
+        assert!(is_local_host("macbook.local", Some("macbook.local")));
+        assert!(is_local_host("MACBOOK.LOCAL", Some("macbook.local")));
+        assert!(is_local_host("macbook", Some("macbook.local")));
+        assert!(is_local_host("MACBOOK", Some("macbook.local")));
+        assert!(!is_local_host("other-host.example", Some("macbook.local")));
+        assert!(!is_local_host("macbook.other", Some("macbook")));
+        assert!(!is_local_host("other-host", None));
     }
 
     #[test]

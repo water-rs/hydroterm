@@ -1005,6 +1005,7 @@ fn clock_fixture_with(
         Rc::new(RefCell::new(Palette::default())),
         crate::fonts::test_font_collection(),
     );
+    surface.focused = true;
     prepare(&mut surface);
     let frame_tick = surface.frame_tick.clone();
     let (canvas, _, _) = surface.into_canvas();
@@ -1191,5 +1192,185 @@ fn zero_extent_canvas_drops_clock_observations() {
     assert_eq!(
         present_canvas_frame(&mut canvas, &fx.resources, 0.0, 0.0, t0),
         NextFrame::Idle
+    );
+}
+
+/// Losing focus drops the blink clock observation so unfocused panes and
+/// background tabs do not wake the renderer every 530ms; regaining focus
+/// restores the blink deadline.
+#[test]
+fn unfocused_surface_drops_blink_clock_observation() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, _) = clock_fixture(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+
+    canvas.view.input(&SurfaceInputEvent::Focus(false));
+    assert_eq!(
+        present_canvas_frame(
+            &mut canvas,
+            &fx.resources,
+            800.0,
+            600.0,
+            t0 + Duration::from_millis(20),
+        ),
+        NextFrame::Idle
+    );
+
+    canvas.view.input(&SurfaceInputEvent::Focus(true));
+    assert_eq!(
+        present_canvas_frame(
+            &mut canvas,
+            &fx.resources,
+            800.0,
+            600.0,
+            t0 + Duration::from_millis(40),
+        ),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+}
+
+/// A surface belonging to a non-selected tab drops blink clock observation even
+/// if its local focus flag has not yet cleared.
+#[test]
+fn hidden_tab_drops_blink_clock_observation() {
+    use waterui_graphics::backend::draw::Instant;
+
+    let (fx, mut canvas, frame_tick) = clock_fixture(true);
+    let t0 = Instant::now();
+    assert_eq!(
+        present_canvas_frame(&mut canvas, &fx.resources, 800.0, 600.0, t0),
+        NextFrame::At(t0 + BLINK_HALF)
+    );
+
+    let _second_tab = fx.app.new_tab();
+    frame_tick.set(frame_tick.snapshot().wrapping_add(1));
+    assert_eq!(
+        present_canvas_frame(
+            &mut canvas,
+            &fx.resources,
+            800.0,
+            600.0,
+            t0 + Duration::from_millis(20),
+        ),
+        NextFrame::Idle
+    );
+}
+
+/// `copy-last-output` (`extract_output_text`) must stop cleanly before the
+/// next prompt row when `D` lands at column 0, include partial final lines when
+/// the command emitted no trailing newline, and return `None` for empty output.
+#[test]
+fn last_output_boundary_excludes_next_prompt_and_handles_no_newline() {
+    use crate::terminal::{OutputMark, OutputSpan};
+
+    // 1. Normal command ending with newline: C at (1, 0), output on rows 1-2,
+    // D at (3, 0) where the next prompt is drawn.
+    let mut term = Term::new(Config::default(), &Sz(6, 40), VoidListener);
+    feed(&mut term, "$ printf 'a\\nb\\n'\r\nalpha\r\nbeta\r\n$ next ");
+    let span = OutputSpan {
+        start: OutputMark {
+            abs_line: 1,
+            col: 0,
+        },
+        end: Some(OutputMark {
+            abs_line: 3,
+            col: 0,
+        }),
+    };
+    assert_eq!(
+        extract_output_text(&mut term, span).as_deref(),
+        Some("alpha\nbeta")
+    );
+
+    // 2. Command with no trailing newline: D arrives at (1, 5) right before
+    // the prompt/marker drawn on the same row.
+    let mut term = Term::new(Config::default(), &Sz(6, 40), VoidListener);
+    feed(&mut term, "$ printf hello\r\nhello$ prompt");
+    let span = OutputSpan {
+        start: OutputMark {
+            abs_line: 1,
+            col: 0,
+        },
+        end: Some(OutputMark {
+            abs_line: 1,
+            col: 5,
+        }),
+    };
+    assert_eq!(
+        extract_output_text(&mut term, span).as_deref(),
+        Some("hello")
+    );
+
+    // 3. Multi-line output without trailing newline.
+    let mut term = Term::new(Config::default(), &Sz(6, 40), VoidListener);
+    feed(&mut term, "$ cmd\r\nline1\r\nline2%");
+    let span = OutputSpan {
+        start: OutputMark {
+            abs_line: 1,
+            col: 0,
+        },
+        end: Some(OutputMark {
+            abs_line: 2,
+            col: 5,
+        }),
+    };
+    assert_eq!(
+        extract_output_text(&mut term, span).as_deref(),
+        Some("line1\nline2")
+    );
+
+    // 4. Full-width row with no trailing newline (pending wrap -> col == cols).
+    let mut term = Term::new(Config::default(), &Sz(4, 5), VoidListener);
+    feed(&mut term, "abcde");
+    let span = OutputSpan {
+        start: OutputMark {
+            abs_line: 0,
+            col: 0,
+        },
+        end: Some(OutputMark {
+            abs_line: 0,
+            col: 5,
+        }),
+    };
+    assert_eq!(
+        extract_output_text(&mut term, span).as_deref(),
+        Some("abcde")
+    );
+
+    // 5. Command producing no output: C and D at the same (row, 0).
+    let mut term = Term::new(Config::default(), &Sz(6, 40), VoidListener);
+    feed(&mut term, "$ true\r\n$ next");
+    let span = OutputSpan {
+        start: OutputMark {
+            abs_line: 1,
+            col: 0,
+        },
+        end: Some(OutputMark {
+            abs_line: 1,
+            col: 0,
+        }),
+    };
+    assert_eq!(extract_output_text(&mut term, span), None);
+
+    // 6. Still-running command (no D mark yet): runs to the bottom of the grid.
+    let mut term = Term::new(Config::default(), &Sz(4, 20), VoidListener);
+    feed(&mut term, "$ tail\r\nrunning");
+    let span = OutputSpan {
+        start: OutputMark {
+            abs_line: 1,
+            col: 0,
+        },
+        end: None,
+    };
+    assert_eq!(
+        extract_output_text(&mut term, span)
+            .as_deref()
+            .map(str::trim_end),
+        Some("running")
     );
 }

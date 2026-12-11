@@ -23,9 +23,22 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite, Options, Shell};
 
-/// Absolute-row span of a command's output: `(C-mark row, Option<D-mark
-/// row>)` — `None` end while the command is still running.
-type OutputSpan = Option<(i64, Option<i64>)>;
+/// Grid position of an OSC 133 command-output boundary (`C` or `D` mark):
+/// absolute row (`history_size + screen_line`) and logical column (including
+/// pending wrap when the cursor already filled the last column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputMark {
+    pub abs_line: i64,
+    pub col: usize,
+}
+
+/// Span of the last command's output: `start` at OSC 133 `C`, `end` at
+/// OSC 133 `D` (`None` while the command is still running).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputSpan {
+    pub start: OutputMark,
+    pub end: Option<OutputMark>,
+}
 use alacritty_terminal::grid::GridCell;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -354,11 +367,11 @@ pub struct Terminal {
     /// mark's exact stream position). Rows drift if scrollback overflows —
     /// the oldest lines drop without a hook to rebase stored marks.
     pub prompt_marks: Arc<std::sync::Mutex<Vec<i64>>>,
-    /// Absolute rows of the last command's output: `Some((start, end))`
-    /// where `start` is the OSC 133 `C` (CommandStart) row and `end` is
-    /// the `D` (CommandEnd) row — `None` end while the command is still
-    /// running. Recorded on the reader thread like `prompt_marks`.
-    pub last_output: Arc<Mutex<OutputSpan>>,
+    /// Span of the last command's output: `start` is the OSC 133 `C`
+    /// (CommandStart) position and `end` is the `D` (CommandEnd) position —
+    /// `None` end while the command is still running. Recorded on the reader
+    /// thread like `prompt_marks`.
+    pub last_output: Arc<Mutex<Option<OutputSpan>>>,
     /// `133;A;redraw=` repaint mode the shell announced for its prompt —
     /// drives the prompt-region clear on resize. Default `True` matches
     /// the reference terminal (a shell repaints its prompt until it says
@@ -428,6 +441,17 @@ impl Terminal {
         ]
         .into_iter()
         .collect();
+        #[cfg(target_os = "macos")]
+        {
+            let lc_all = std::env::var("LC_ALL").ok();
+            let lc_ctype = std::env::var("LC_CTYPE").ok();
+            let lang = std::env::var("LANG").ok();
+            for (k, v) in
+                macos_utf8_locale_fallback(lc_all.as_deref(), lc_ctype.as_deref(), lang.as_deref())
+            {
+                env.insert(k.to_owned(), v.to_owned());
+            }
+        }
         env.extend(extra_env);
         // `env = NAME=VALUE` config lines — applied last so a user entry
         // can override even the defaults and integration vars above.
@@ -571,11 +595,7 @@ impl Terminal {
         if pgid <= 0 || pgid == shell_pid {
             return None;
         }
-        std::fs::read_to_string(format!("/proc/{pgid}/comm"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| Some(format!("process {pgid}")))
+        process_name(pgid).or_else(|| Some(format!("process {pgid}")))
     }
 
     /// Write user input bytes to the PTY. Before the deferred spawn
@@ -831,11 +851,85 @@ fn cursor_row_text<T: EventListener>(term: &Term<T>) -> String {
     s.trim_end().to_owned()
 }
 
+/// Resolve a process's short name by PID for `confirm-close` prompts.
+#[cfg(target_os = "macos")]
+fn process_name(pid: libc::pid_t) -> Option<String> {
+    unsafe extern "C" {
+        fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    // macOS `proc_name` copies `p_name` (up to `2 * MAXCOMLEN` = 32 bytes)
+    // NUL-terminated into `buf` and returns the byte length or <= 0 on error.
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    let len = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let name = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Resolve a process's short name by PID from `/proc/{pid}/comm`.
+#[cfg(not(target_os = "macos"))]
+fn process_name(pid: libc::pid_t) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_utf8_locale(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    lower.contains("utf-8") || lower.contains("utf8")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_unset_or_posix(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), None | Some("" | "C" | "POSIX"))
+}
+
+/// Fallback UTF-8 locale overrides for macOS GUI launches (Finder/Dock/
+/// Spotlight) where `LANG`/`LC_CTYPE`/`LC_ALL` are unset or `"C"`/`"POSIX"`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_utf8_locale_fallback(
+    lc_all: Option<&str>,
+    lc_ctype: Option<&str>,
+    lang: Option<&str>,
+) -> Vec<(&'static str, &'static str)> {
+    if lc_all.is_some_and(is_utf8_locale) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let lc_all_is_posix = matches!(lc_all.map(str::trim), Some("C" | "POSIX"));
+    if lc_all_is_posix {
+        // POSIX `setlocale` treats an empty `LC_ALL` as unset so `LANG` /
+        // `LC_CTYPE` take effect in child shells.
+        out.push(("LC_ALL", ""));
+    }
+    let lc_ctype_is_posix = matches!(lc_ctype.map(str::trim), Some("C" | "POSIX"));
+    if lc_ctype_is_posix {
+        out.push(("LC_CTYPE", "UTF-8"));
+    }
+    let has_utf8 = lc_ctype.is_some_and(is_utf8_locale) || lang.is_some_and(is_utf8_locale);
+    if !has_utf8 {
+        if is_unset_or_posix(lang) && is_unset_or_posix(lc_all) {
+            out.push(("LANG", "en_US.UTF-8"));
+        } else if !lc_ctype_is_posix {
+            out.push(("LC_CTYPE", "UTF-8"));
+        }
+    }
+    out
+}
+
 /// The user's `$SHELL` plus args/env that inject shell integration where
-/// supported — bash gets `--rcfile <generated>`, zsh a `ZDOTDIR` with a
-/// chain-sourcing `.zshrc`, fish a `-C` init command. All emit OSC 133
-/// prompt marks and OSC 7 cwd. `shell-integration` limits injection to
-/// one shell (`none` disables it entirely, `detect` is all supported).
+/// supported — bash gets `--rcfile <generated>`, zsh a `ZDOTDIR` with
+/// chain-sourcing `.zshenv`/`.zprofile`/`.zshrc`/`.zlogin` shims, fish a
+/// `-C` init command. All emit OSC 133 prompt marks and OSC 7 cwd.
+/// `shell-integration` limits injection to one shell (`none` disables it
+/// entirely, `detect` is all supported).
 fn shell_with_integration(
     mode: crate::config::ShellIntegration,
     features: crate::config::ShellFeatures,
@@ -861,9 +955,9 @@ fn shell_with_integration(
             ),
             None => (Shell::new(program, Vec::new()), HashMap::new()),
         },
-        "zsh" => match zsh_integration_dir() {
+        "zsh" => match zsh_integration_dir(features) {
             Some(dir) => {
-                let env = HashMap::from([("ZDOTDIR".to_owned(), dir)]);
+                let env = zsh_integration_env(dir, std::env::var("ZDOTDIR").ok());
                 (Shell::new(program, Vec::new()), env)
             }
             None => (Shell::new(program, Vec::new()), HashMap::new()),
@@ -913,17 +1007,10 @@ fn bash_integration_rc(features: crate::config::ShellFeatures) -> Option<String>
     Some(path.to_string_lossy().into_owned())
 }
 
-/// Write the zsh `ZDOTDIR` (a dir containing `.zshrc` that chain-sources
-/// the user's real rc); returns the dir path.
-fn zsh_integration_dir() -> Option<String> {
-    let dir = integration_base()?.join("zsh");
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::write(dir.join(".zshrc"), ZSH_INTEGRATION).ok()?;
-    Some(dir.to_string_lossy().into_owned())
-}
-
-/// Zsh `ZDOTDIR/.zshrc`: sources the user's real zshrc, then hooks
-/// `precmd`/`preexec` for OSC 133 marks + OSC 7 cwd.
+/// Build the zsh `ZDOTDIR/.zshrc`: restores the user's original `ZDOTDIR`,
+/// sources their `.zshrc`, hooks `precmd`/`preexec` for OSC 133 marks + OSC 7
+/// cwd, and appends optional `shell-integration-features` (`title`, `cursor`,
+/// `sudo`).
 ///
 /// Prompt marks are embedded in PS1/PS2 (`%{ %}` zero-width escapes),
 /// the reference zsh integration's approach (ghostty's
@@ -950,42 +1037,54 @@ fn zsh_integration_dir() -> Option<String> {
 /// at most the displaced cursor row — the prompt region survives a
 /// resize even when the repaint lands late or waits for the next
 /// keystroke, and the eventual repaint still redraws the full prompt.
-const ZSH_INTEGRATION: &str = r#"# hydroterm shell integration (auto-generated)
-[ -f /etc/zsh/zshrc ] && . /etc/zsh/zshrc
-[ -f "$HOME/.zshrc" ] && . "$HOME/.zshrc"
-__hydro_markA=$'%{\e]133;A;cl=line;redraw=last\a%}'
-__hydro_markS=$'%{\e]133;P;k=s\a%}'
-__hydro_markB=$'%{\e]133;B\a%}'
-__hydro_precmd() {
-  builtin local s=$?
-  builtin printf '\e]133;D;%s\e\\\e]7;file://%s%s\e\\' "$s" "$HOST" "$PWD"
-  if [[ -o prompt_percent ]]; then
-    # Start each cycle from the pre-mark PS1 so a theme's edits stick.
-    if [[ -n ${__hydro_marked_ps1+x} && $PS1 == $__hydro_marked_ps1 ]]; then
-      PS1=$__hydro_saved_ps1
-      PS2=$__hydro_saved_ps2
-    fi
-    __hydro_saved_ps1=$PS1
-    __hydro_saved_ps2=$PS2
-    # A trailing bare % would fuse with the mark's %{ into an escape.
-    [[ $PS1 == *[^%]% || $PS1 == % ]] && PS1=$PS1%
-    PS1=${__hydro_markA}${PS1}${__hydro_markB}
-    [[ $PS1 == *$'\n'* ]] && PS1=${PS1//$'\n'/$'\n'$__hydro_markS}
-    [[ $PS2 == *[^%]% || $PS2 == % ]] && PS2=$PS2%
-    PS2=${__hydro_markS}${PS2}${__hydro_markB}
-    __hydro_marked_ps1=$PS1
-  else
-    builtin printf '\e]133;A;cl=line;redraw=last\a'
-  fi
+fn zsh_rc(features: &crate::config::ShellFeatures) -> String {
+    let mut rc = include_str!("integration/zsh.zshrc").to_owned();
+    if features.title {
+        rc.push_str(include_str!("integration/zsh-title.zsh"));
+    }
+    if features.cursor {
+        rc.push_str(include_str!("integration/zsh-cursor.zsh"));
+    }
+    if features.sudo {
+        rc.push_str(include_str!("integration/zsh-sudo.zsh"));
+    }
+    rc
 }
-__hydro_preexec() { builtin printf '\e]133;C\e\\' }
-precmd_functions+=(__hydro_precmd)
-preexec_functions+=(__hydro_preexec)
-functions[zle-line-init]="
-  if [[ \$PS1 != *$'%{\\e]133;A'* ]]; then builtin printf '\e]133;P;k=i\a\e]133;B\a'; fi
-"${functions[zle-line-init]-}
-zle -N zle-line-init 2>/dev/null
-"#;
+
+fn zsh_integration_env(dir: String, orig_zdotdir: Option<String>) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    if let Some(orig) = orig_zdotdir
+        && orig != dir
+    {
+        env.insert("HYDROTERM_ORIG_ZDOTDIR".to_owned(), orig);
+    }
+    env.insert("ZDOTDIR".to_owned(), dir);
+    env
+}
+
+fn write_zsh_integration_dir(
+    dir: &std::path::Path,
+    features: &crate::config::ShellFeatures,
+) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(".zshenv"), include_str!("integration/zsh.zshenv"))?;
+    std::fs::write(
+        dir.join(".zprofile"),
+        include_str!("integration/zsh.zprofile"),
+    )?;
+    std::fs::write(dir.join(".zshrc"), zsh_rc(features))?;
+    std::fs::write(dir.join(".zlogin"), include_str!("integration/zsh.zlogin"))?;
+    Ok(())
+}
+
+/// Write the zsh `ZDOTDIR` (`.zshenv`, `.zprofile`, `.zshrc`, `.zlogin` that
+/// preserve `ZDOTDIR` and chain-source the user's real startup files); returns
+/// the dir path.
+fn zsh_integration_dir(features: crate::config::ShellFeatures) -> Option<String> {
+    let dir = integration_base()?.join("zsh");
+    write_zsh_integration_dir(&dir, &features).ok()?;
+    Some(dir.to_string_lossy().into_owned())
+}
 
 /// Fish `-C` init command: `fish_postexec`/`fish_preexec` events carry
 /// the marks; `fish_prompt` is wrapped — its sequential stdout is the
@@ -1197,7 +1296,7 @@ enum SemKind {
 struct Marks {
     sem: Arc<Mutex<SemKind>>,
     prompt_marks: Arc<std::sync::Mutex<Vec<i64>>>,
-    last_output: Arc<Mutex<OutputSpan>>,
+    last_output: Arc<Mutex<Option<OutputSpan>>>,
     redraw: Arc<Mutex<ShellRedraw>>,
     /// Set at `133;C`, consumed at `133;D` — feeds
     /// `notify-on-command-finish-after`.
@@ -1210,7 +1309,9 @@ impl Marks {
     /// hand right after the parser consumed the sequence's bytes, so the
     /// cursor position is exactly where the shell placed the mark.
     fn dispatch<T: EventListener>(&mut self, term: &mut Term<T>, ev: &TapEvent) {
-        let abs = term.grid().history_size() as i64 + i64::from(term.grid().cursor.point.line.0);
+        let grid = term.grid();
+        let abs = grid.history_size() as i64 + i64::from(grid.cursor.point.line.0);
+        let mark_col = grid.cursor.point.column.0 + usize::from(grid.cursor.input_needs_wrap);
         match ev {
             TapEvent::PromptStart => {
                 *self.sem.lock().unwrap() = SemKind::Prompt;
@@ -1225,14 +1326,25 @@ impl Marks {
             TapEvent::PromptEnd => *self.sem.lock().unwrap() = SemKind::Input,
             TapEvent::CommandStart => {
                 *self.sem.lock().unwrap() = SemKind::Output;
-                *self.last_output.lock().unwrap() = Some((abs, None));
+                *self.last_output.lock().unwrap() = Some(OutputSpan {
+                    start: OutputMark {
+                        abs_line: abs,
+                        col: mark_col,
+                    },
+                    end: None,
+                });
                 *self.command_started_at.lock().unwrap() = Some(std::time::Instant::now());
             }
             TapEvent::CommandEnd(_) => {
                 let mut out = self.last_output.lock().unwrap();
                 // A `D` with no pending `C` keeps the stale span.
-                if let Some((start, None)) = *out {
-                    *out = Some((start, Some(abs)));
+                if let Some(span) = out.as_mut()
+                    && span.end.is_none()
+                {
+                    span.end = Some(OutputMark {
+                        abs_line: abs,
+                        col: mark_col,
+                    });
                 }
             }
             TapEvent::ShellRedraw(r) => *self.redraw.lock().unwrap() = *r,
@@ -2375,13 +2487,291 @@ mod tests {
         // tail, continuations via `133;P;k=s`. `redraw=last` declares
         // zsh's deferred WINCH repaint honestly (same class as bash's
         // `redraw=last`): only the displaced cursor row may be cleared.
-        assert!(ZSH_INTEGRATION.contains(r#"$'%{\e]133;A;cl=line;redraw=last\a%}'"#));
-        assert!(ZSH_INTEGRATION.contains("${__hydro_markA}${PS1}${__hydro_markB}"));
-        assert!(ZSH_INTEGRATION.contains(r#"$'%{\e]133;P;k=s\a%}'"#));
-        assert!(ZSH_INTEGRATION.contains(r#"$'%{\e]133;B\a%}'"#));
+        let rc = zsh_rc(&ShellFeatures {
+            title: false,
+            cursor: false,
+            sudo: false,
+        });
+        assert!(rc.contains(r#"$'%{\e]133;A;cl=line;redraw=last\a%}'"#));
+        assert!(rc.contains("${__hydro_markA}${PS1}${__hydro_markB}"));
+        assert!(rc.contains(r#"$'%{\e]133;P;k=s\a%}'"#));
+        assert!(rc.contains(r#"$'%{\e]133;B\a%}'"#));
         // A repainted prompt re-marks via `133;P;k=i` when PS1 was
         // rewritten after precmd (ghostty-integration:269-281).
-        assert!(ZSH_INTEGRATION.contains("133;P;k=i"));
+        assert!(rc.contains("133;P;k=i"));
+    }
+
+    #[test]
+    fn zsh_integration_feature_blocks() {
+        let none = zsh_rc(&ShellFeatures {
+            title: false,
+            cursor: false,
+            sudo: false,
+        });
+        assert!(!none.contains("__hydro_title_precmd"));
+        assert!(!none.contains("__hydro_cursor_precmd"));
+        assert!(!none.contains("sudo()"));
+
+        let all = zsh_rc(&ShellFeatures {
+            title: true,
+            cursor: true,
+            sudo: true,
+        });
+        assert!(all.contains("__hydro_title_precmd"));
+        assert!(all.contains(r"\e]2;%n@%m:%~\a"));
+        assert!(all.contains("__hydro_title_preexec"));
+        assert!(all.contains("__hydro_cursor_precmd"));
+        assert!(all.contains(r"\e[5 q"));
+        assert!(all.contains(r"\e[0 q"));
+        assert!(all.contains("sudo()"));
+        assert!(all.contains("TERMINFO"));
+    }
+
+    #[test]
+    fn zsh_integration_preserves_zdotdir_and_writes_shims() {
+        let env_with_orig = zsh_integration_env(
+            "/tmp/hydroterm/zsh".to_owned(),
+            Some("/Users/test/.config/zsh".to_owned()),
+        );
+        assert_eq!(
+            env_with_orig.get("ZDOTDIR").map(String::as_str),
+            Some("/tmp/hydroterm/zsh")
+        );
+        assert_eq!(
+            env_with_orig
+                .get("HYDROTERM_ORIG_ZDOTDIR")
+                .map(String::as_str),
+            Some("/Users/test/.config/zsh")
+        );
+
+        let env_without_orig = zsh_integration_env("/tmp/hydroterm/zsh".to_owned(), None);
+        assert_eq!(
+            env_without_orig.get("ZDOTDIR").map(String::as_str),
+            Some("/tmp/hydroterm/zsh")
+        );
+        assert!(!env_without_orig.contains_key("HYDROTERM_ORIG_ZDOTDIR"));
+
+        let env_self = zsh_integration_env(
+            "/tmp/hydroterm/zsh".to_owned(),
+            Some("/tmp/hydroterm/zsh".to_owned()),
+        );
+        assert!(!env_self.contains_key("HYDROTERM_ORIG_ZDOTDIR"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "hydroterm-zsh-test-{}-{}",
+            std::process::id(),
+            sniff_ms()
+        ));
+        let features = ShellFeatures {
+            title: true,
+            cursor: true,
+            sudo: true,
+        };
+        write_zsh_integration_dir(&dir, &features).expect("write zsh integration dir");
+        let zshenv = std::fs::read_to_string(dir.join(".zshenv")).unwrap();
+        let zprofile = std::fs::read_to_string(dir.join(".zprofile")).unwrap();
+        let zshrc = std::fs::read_to_string(dir.join(".zshrc")).unwrap();
+        let zlogin = std::fs::read_to_string(dir.join(".zlogin")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(zshenv.contains("HYDROTERM_ORIG_ZDOTDIR"));
+        assert!(zshenv.contains("${ZDOTDIR:-$HOME}/.zshenv"));
+        assert!(zprofile.contains("HYDROTERM_ORIG_ZDOTDIR"));
+        assert!(zprofile.contains("${ZDOTDIR:-$HOME}/.zprofile"));
+        assert!(zshrc.contains("unset HYDROTERM_ORIG_ZDOTDIR"));
+        assert!(zshrc.contains("unset ZDOTDIR"));
+        assert!(zshrc.contains("${ZDOTDIR:-$HOME}/.zshrc"));
+        assert!(zlogin.contains("unset HYDROTERM_ORIG_ZDOTDIR"));
+        assert!(zlogin.contains("${ZDOTDIR:-$HOME}/.zlogin"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zsh_integration_runs_and_restores_zdotdir_in_zsh() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "hydroterm-zsh-live-{}-{}",
+            std::process::id(),
+            sniff_ms()
+        ));
+        let hydro_zdotdir = root.join("hydro");
+        let user_zdotdir = root.join("user");
+        std::fs::create_dir_all(&user_zdotdir).unwrap();
+        std::fs::write(user_zdotdir.join(".zshenv"), "USER_ZSHENV=1\n").unwrap();
+        std::fs::write(user_zdotdir.join(".zprofile"), "USER_ZPROFILE=1\n").unwrap();
+        std::fs::write(user_zdotdir.join(".zshrc"), "USER_ZSHRC=1\n").unwrap();
+        std::fs::write(user_zdotdir.join(".zlogin"), "USER_ZLOGIN=1\n").unwrap();
+
+        let features = ShellFeatures {
+            title: true,
+            cursor: true,
+            sudo: true,
+        };
+        write_zsh_integration_dir(&hydro_zdotdir, &features).unwrap();
+
+        // Interactive login shell with custom ZDOTDIR: every user file runs,
+        // ZDOTDIR is restored to user_zdotdir, and HYDROTERM_ORIG_ZDOTDIR is unset.
+        let out = Command::new("/bin/zsh")
+            .args([
+                "-il",
+                "-c",
+                "print -r -- \"env=$USER_ZSHENV prof=$USER_ZPROFILE rc=$USER_ZSHRC login=$USER_ZLOGIN zdot=${ZDOTDIR-UNSET} orig=${HYDROTERM_ORIG_ZDOTDIR-UNSET}\"",
+            ])
+            .env("HOME", &root)
+            .env("ZDOTDIR", &hydro_zdotdir)
+            .env("HYDROTERM_ORIG_ZDOTDIR", &user_zdotdir)
+            .output()
+            .expect("spawn /bin/zsh");
+        assert!(
+            out.status.success(),
+            "zsh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "env=1 prof=1 rc=1 login=1 zdot={} orig=UNSET",
+                user_zdotdir.display()
+            )),
+            "unexpected zsh output: {stdout:?}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Interactive login shell with no prior ZDOTDIR: ZDOTDIR is unset and
+        // $HOME startup files are sourced.
+        std::fs::write(root.join(".zprofile"), "HOME_ZPROFILE=1\n").unwrap();
+        let out = Command::new("/bin/zsh")
+            .args([
+                "-il",
+                "-c",
+                "print -r -- \"home_prof=$HOME_ZPROFILE zdot=${ZDOTDIR-UNSET} orig=${HYDROTERM_ORIG_ZDOTDIR-UNSET}\"",
+            ])
+            .env("HOME", &root)
+            .env("ZDOTDIR", &hydro_zdotdir)
+            .env_remove("HYDROTERM_ORIG_ZDOTDIR")
+            .output()
+            .expect("spawn /bin/zsh");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            out.status.success(),
+            "zsh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("home_prof=1 zdot=UNSET orig=UNSET"),
+            "unexpected zsh output: {stdout:?}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_name_resolves_current_process() {
+        let name = process_name(std::process::id() as libc::pid_t)
+            .expect("current process name must resolve on macOS");
+        assert!(!name.is_empty());
+        assert!(!name.starts_with("process "));
+        assert_eq!(process_name(-1), None);
+    }
+
+    #[test]
+    fn macos_utf8_locale_fallback_cases() {
+        assert_eq!(
+            macos_utf8_locale_fallback(None, None, None),
+            vec![("LANG", "en_US.UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, None, Some("")),
+            vec![("LANG", "en_US.UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, None, Some("C")),
+            vec![("LANG", "en_US.UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, None, Some("POSIX")),
+            vec![("LANG", "en_US.UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(Some("en_US.UTF-8"), Some("C"), Some("C")),
+            Vec::new()
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, Some("UTF-8"), None),
+            Vec::new()
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, None, Some("ja_JP.utf8")),
+            Vec::new()
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, Some("C"), Some("en_US.UTF-8")),
+            vec![("LC_CTYPE", "UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, Some("POSIX"), None),
+            vec![("LC_CTYPE", "UTF-8"), ("LANG", "en_US.UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(None, None, Some("fr_FR.ISO8859-1")),
+            vec![("LC_CTYPE", "UTF-8")]
+        );
+        assert_eq!(
+            macos_utf8_locale_fallback(Some("C"), None, None),
+            vec![("LC_ALL", ""), ("LANG", "en_US.UTF-8")]
+        );
+    }
+
+    #[test]
+    fn last_output_marks_record_column_and_pending_wrap() {
+        use crate::osctap::OscScanner;
+
+        let mut term = Term::new(Config::default(), &Sz(6, 5), VoidListener);
+        let (sink, _rx) = mpsc::channel();
+        let mut marks = Marks {
+            sem: Arc::new(Mutex::new(SemKind::Output)),
+            prompt_marks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_output: Arc::new(Mutex::new(None)),
+            redraw: Arc::new(Mutex::new(ShellRedraw::True)),
+            command_started_at: Arc::new(Mutex::new(None)),
+            sink,
+        };
+        let mut scanner = OscScanner::new();
+        let mut parser: Processor = Processor::new();
+        let mut seg = [0u8; 65536];
+
+        let mut feed_bytes = |bytes: &[u8]| {
+            scanner.feed(bytes);
+            while scanner.has_pending() {
+                let (n, events) = scanner.take(&mut seg);
+                if n == 0 && events.is_empty() {
+                    break;
+                }
+                advance_tagged(&mut parser, &mut marks, &mut term, &seg[..n]);
+                for ev in &events {
+                    marks.dispatch(&mut term, ev);
+                }
+            }
+        };
+
+        // Full 5-column row with no trailing newline sets pending wrap;
+        // `D` must record col == 5 (past the last cell), not 4.
+        feed_bytes(b"\x1b]133;C\x07abcde\x1b]133;D;0\x07");
+        assert_eq!(
+            *marks.last_output.lock().unwrap(),
+            Some(OutputSpan {
+                start: OutputMark {
+                    abs_line: 0,
+                    col: 0
+                },
+                end: Some(OutputMark {
+                    abs_line: 0,
+                    col: 5
+                }),
+            })
+        );
     }
 
     // -- semantic marks ------------------------------------------------------
